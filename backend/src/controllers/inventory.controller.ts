@@ -1,20 +1,35 @@
 import { Request, Response } from 'express';
 import { prisma } from '../lib/prisma';
 import { InventoryService } from '../services/inventory.service';
-import { syncInventoryToLedger, syncAllInventoryToLedger, syncOpeningBalances } from '../services/inventoryLedger.service';
+import {
+  syncInventoryToLedger,
+  syncAllInventoryToLedger,
+  syncOpeningBalances,
+  syncClinicInventoryValuationToGL,
+  ensureClinicInventorySynced,
+} from '../services/inventoryLedger.service';
 import { getPaginationOptions, PaginatedResult } from '../utils/pagination';
+import {
+  calculateClinicInventoryValuation,
+  resolveStockUnitCost,
+  resolveStockSellingPrice,
+} from '../utils/inventoryValuation';
+import { parseLocalDate } from '../utils/date';
+import { roundCurrency } from '../utils/currency';
 
 /**
  * Get stock list for a specific branch
  */
 export const getBranchStocks = async (req: Request, res: Response) => {
   try {
-    const { search, productId } = req.query;
+    const { search, productId, category } = req.query;
     const branchId = req.query.branchId || req.headers['x-clinic-id'];
 
     if (!branchId) {
       return res.status(400).json({ message: 'branchId is required' });
     }
+
+    await ensureClinicInventorySynced(branchId as string);
 
     // Drill-down logic: If productId is provided, return detailed batch breakdown
     if (productId) {
@@ -22,100 +37,66 @@ export const getBranchStocks = async (req: Request, res: Response) => {
         where: {
           branchId: branchId as string,
           productId: productId as string,
-          onHandQty: { gt: 0 } // Pro-Tip: GT 0 for efficiency
+          onHandQty: { gt: 0 }
         },
         include: {
           batch: true,
-          product: { select: { productName: true, productCode: true, unit: true } }
+          product: {
+            select: {
+              productName: true,
+              productCode: true,
+              unit: true,
+              purchasePrice: true,
+              sellingPrice: true,
+              branchPrices: {
+                where: { branchId: branchId as string },
+                select: { branchId: true, purchasePrice: true, sellingPrice: true },
+              },
+              masterProduct: {
+                select: { purchasePrice: true, sellingPrice: true },
+              },
+            },
+          },
         },
         orderBy: { batch: { expiryDate: 'asc' } }
       });
-      return res.json(batchStocks);
+
+      const enrichedBatches = batchStocks.map((s) => {
+        const unitCost = resolveStockUnitCost(s);
+        const sellingPrice = resolveStockSellingPrice(s);
+        return {
+          ...s,
+          unitCost,
+          sellingPrice,
+          totalValue: roundCurrency(s.onHandQty * unitCost),
+          batch: s.batch
+            ? {
+                ...s.batch,
+                purchasePrice: s.batch.purchasePrice && s.batch.purchasePrice > 0 ? s.batch.purchasePrice : unitCost,
+              }
+            : null,
+        };
+      });
+
+      return res.json(enrichedBatches);
     }
 
     const { skip, take, page, limit } = getPaginationOptions(req.query);
     const pageParam = req.query.page;
 
-    // Single-Line View Logic: Query Product table which already has synced 'quantity'
-    // This eliminates redundancy while maintaining performance.
-    const [total, products] = await Promise.all([
-      prisma.product.count({
-        where: {
-          clinicId: branchId as string,
-          quantity: { gt: 0 }, // Pro-Tip: Hide zero stock at DB level
-          productName: { contains: search as string, mode: 'insensitive' },
-        }
-      }),
-      prisma.product.findMany({
-        where: {
-          clinicId: branchId as string,
-          quantity: { gt: 0 },
-          productName: { contains: search as string, mode: 'insensitive' },
-        },
-        include: {
-          masterProduct: { select: { productCategory: { select: { categoryName: true } } } },
-          clinic: { select: { name: true } },
-          _count: {
-            select: { inventoryStocks: { where: { onHandQty: { gt: 0 } } } }
-          },
-          inventoryStocks: {
-            select: { reservedQty: true }
-          }
-        },
-        orderBy: { productName: 'asc' },
-        skip: pageParam ? skip : undefined,
-        take: pageParam ? take : undefined,
-      })
-    ]);
-
-    // Map to a unified response format that the frontend can easily consume
-    const aggregatedStocks = (products as any[]).map(p => {
-      const reservedQty = p.inventoryStocks?.reduce((sum: number, is: any) => sum + (is.reservedQty || 0), 0) || 0;
-
-      return {
-        id: p.id,
-        productId: p.id,
-        productName: p.productName,
-        productCode: p.productCode,
-        category: p.masterProduct?.productCategory?.categoryName || 'N/A',
-        unit: p.unit,
-        onHandQty: p.quantity,
-        reservedQty: reservedQty,
-        branchId: p.clinicId,
-        branchName: p.clinic?.name || 'N/A',
-        minStockAlert: p.minimumStock,
-        batchCount: p._count?.inventoryStocks || 0,
-        // Compatibility structure for existing UI
-        product: {
-          productName: p.productName,
-          productCode: p.productCode,
-          isMedicine: (p.masterProduct?.productCategory?.categoryName || '').toLowerCase().includes('obat') || (p.masterProduct?.productCategory?.categoryName || '').toLowerCase().includes('medicine'),
-          purchasePrice: p.purchasePrice,
-          sellingPrice: p.sellingPrice
-        }
-      };
+    // Gunakan kalkulasi valuasi terpadu dari InventoryStock (sumber kebenaran tunggal)
+    // agar nilai per baris produk dan totalAssetValue 100% identik dengan Neraca, Rekonsiliasi GL, dan Executive Summary.
+    const valuation = await calculateClinicInventoryValuation(prisma, {
+      branchId: branchId as string,
+      search: search as string | undefined,
+      filterType: (category as string) || 'all',
     });
 
-    // Calculate total asset value across ALL pages for the current search accurately using batch prices
-    const allMatchingStocks = await prisma.inventoryStock.findMany({
-      where: {
-        branchId: branchId as string,
-        onHandQty: { gt: 0 },
-        product: {
-          productName: { contains: search as string, mode: 'insensitive' }
-        }
-      },
-      select: { 
-        onHandQty: true, 
-        unitCost: true,
-        product: {
-          select: { purchasePrice: true }
-        }
-      }
-    });
-    const totalAssetValue = allMatchingStocks.reduce((sum, s) => {
-      return sum + (s.onHandQty * (s.unitCost ?? s.product?.purchasePrice ?? 0));
-    }, 0);
+    const total = valuation.products.length;
+    const totalAssetValue = valuation.totalPhysicalValue;
+    const aggregatedStocks = pageParam
+      ? valuation.products.slice(skip, skip + take)
+      : valuation.products;
 
     if (pageParam) {
       const result: PaginatedResult<any> & { meta: { totalAssetValue?: number } } = {
@@ -186,6 +167,8 @@ export const getStockMutations = async (req: Request, res: Response) => {
       return res.status(400).json({ message: 'branchId is required' });
     }
 
+    await ensureClinicInventorySynced(branchId as string);
+
     const whereClause: any = { branchId: branchId as string };
     if (productId) whereClause.productId = productId as string;
     
@@ -200,8 +183,8 @@ export const getStockMutations = async (req: Request, res: Response) => {
 
     if (startDate || endDate) {
       whereClause.createdAt = {};
-      if (startDate) whereClause.createdAt.gte = new Date(startDate as string);
-      if (endDate) whereClause.createdAt.lte = new Date(endDate as string);
+      if (startDate) whereClause.createdAt.gte = parseLocalDate(startDate as string, false);
+      if (endDate) whereClause.createdAt.lte = parseLocalDate(endDate as string, true);
     }
 
     const { skip, take, page, limit } = getPaginationOptions(req.query);
@@ -265,17 +248,30 @@ export const adjustStock = async (req: Request, res: Response) => {
       // Get product for fallback pricing
       const product = await tx.product.findUnique({
         where: { id: productId },
-        include: { inventoryBatches: { where: { id: batchId || '' } } }
+        include: {
+          inventoryBatches: { where: { id: batchId || '' } },
+          branchPrices: { where: { branchId } },
+          masterProduct: true,
+        }
       });
       if (!product) throw new Error('Produk tidak ditemukan');
-
-      const batchPrice = product.inventoryBatches[0]?.purchasePrice;
-      const unitCost = batchPrice ?? product.purchasePrice ?? 0;
-      const sellingPrice = product.sellingPrice ?? 0;
 
       // 1. Get Stock Record ID (Prisma findUnique can have issues with null batchId in composite keys)
       const existingStock = await tx.inventoryStock.findFirst({
         where: { branchId, productId, batchId: batchId || null }
+      });
+
+      const batchRecord = product.inventoryBatches[0] || null;
+      const unitCost = resolveStockUnitCost({
+        branchId,
+        unitCost: existingStock?.unitCost,
+        batch: batchRecord,
+        product,
+      });
+      const sellingPrice = resolveStockSellingPrice({
+        branchId,
+        sellingPrice: existingStock?.sellingPrice,
+        product,
       });
 
       let stock;
@@ -349,6 +345,13 @@ export const adjustStock = async (req: Request, res: Response) => {
 
       // 5. Synchronize total quantity
       await InventoryService.syncProductQuantity(tx, productId, branchId);
+
+      // 6. Sync ke General Ledger (atomic & idempotent) agar GL Persediaan tetap sinkron dengan stok fisik
+      try {
+        await syncInventoryToLedger(mutation.id, { tx, idempotent: true });
+      } catch (glErr) {
+        console.error(`[adjustStock] GL sync gagal untuk mutasi ${mutation.id}:`, (glErr as Error).message);
+      }
 
       return { stock, mutation };
     });
@@ -704,7 +707,38 @@ export const finalizeOpname = async (req: Request, res: Response) => {
       const modifiedProductIds = new Set<string>();
 
       for (const item of session.items) {
-        if (item.diffQty === 0) continue;
+        // Jika diffQty == 0 namun user menginput unitPrice > 0, tetap update harga beli & expiryDate pada batch/stock
+        if (item.diffQty === 0) {
+          if (item.unitPrice > 0) {
+            await tx.product.update({
+              where: { id: item.productId },
+              data: { purchasePrice: item.unitPrice },
+            });
+            if (item.batchId) {
+              await tx.inventoryBatch.update({
+                where: { id: item.batchId },
+                data: {
+                  purchasePrice: item.unitPrice,
+                  ...(item.expiryDate ? { expiryDate: new Date(item.expiryDate) } : {}),
+                },
+              });
+            }
+            const existingZeroDiffStock = await tx.inventoryStock.findFirst({
+              where: {
+                branchId: session.branchId,
+                productId: item.productId,
+                batchId: item.batchId || null,
+              },
+            });
+            if (existingZeroDiffStock) {
+              await tx.inventoryStock.update({
+                where: { id: existingZeroDiffStock.id },
+                data: { unitCost: item.unitPrice },
+              });
+            }
+          }
+          continue;
+        }
 
         // 1. Update Product Price (branch) + ambil sellingPrice dari master
         const branchProduct = await tx.product.update({
@@ -894,6 +928,13 @@ export const finalizeOpname = async (req: Request, res: Response) => {
 
       // 5. Synchronize total quantities (Bulk sync)
       await InventoryService.syncMultipleProductsQuantity(tx, Array.from(modifiedProductIds), session.branchId);
+
+      // 5.5 Selaraskan nilai Buku Besar (GL) Persediaan dengan Nilai Aset Fisik terbaru
+      // (mengatasi perubahan harga beli pada stok eksisting saat opname)
+      await syncClinicInventoryValuationToGL(session.branchId, {
+        tx,
+        reason: `Penyelarasan Valuasi Stok Opname #${session.id.slice(0, 8)}`,
+      });
 
       // 6. Mark Session as COMPLETED
       return await tx.stockOpnameSession.update({
@@ -1314,46 +1355,75 @@ export const syncInventoryPrices = async (req: Request, res: Response) => {
 
     console.log(`[SyncInventoryPrices] Stock Updated: ${stockUpdatedCount}, Mutations Updated: ${mutationUpdatedCount}`);
 
-    // 2.5 Auto-Reconcile orphaned physical stock differences
+    // 2.5 Auto-Reconcile orphaned physical stock differences (union of stocks & mutGroups)
     console.log('[SyncInventoryPrices] Reconciling physical stock differences...');
     const allClinics = await prisma.clinic.findMany();
     const sysUser = await prisma.user.findFirst();
     let reconciliationCount = 0;
-    
+
     for (const clinic of allClinics) {
-      const stocks = await prisma.inventoryStock.findMany({ 
+      const stocks = await prisma.inventoryStock.findMany({
         where: { branchId: clinic.id },
-        include: { product: { include: { branchPrices: { where: { branchId: clinic.id } }, masterProduct: true } } } 
+        include: {
+          batch: true,
+          product: {
+            include: {
+              branchPrices: { where: { branchId: clinic.id } },
+              masterProduct: true,
+            },
+          },
+        },
       });
       const muts = await prisma.inventoryMutation.findMany({ where: { branchId: clinic.id } });
-      
-      const mutGroups: any = {};
+
+      const mutGroups: Record<string, { qty: number }> = {};
       for (const m of muts) {
+        if (m.referenceType === 'ASSEMBLY') continue;
         const key = m.productId + '_' + (m.batchId || 'null');
         if (!mutGroups[key]) mutGroups[key] = { qty: 0 };
         if (m.type === 'OPENING_BALANCE' || m.type === 'IN' || m.type === 'PURCHASE' || m.type === 'ADJUSTMENT') {
           mutGroups[key].qty += m.quantity;
-        } else if (m.type === 'OUT' || m.type === 'SALE' || m.type === 'USAGE' || m.type === 'EXPIRED') {
-          mutGroups[key].qty -= m.quantity;
+        } else if (m.type === 'OUT' || m.type === 'SALE' || m.type === 'USAGE' || m.type === 'EXPIRED' || m.type === 'RETURN') {
+          mutGroups[key].qty -= Math.abs(m.quantity);
+        } else if (m.type === 'TRANSFER') {
+          mutGroups[key].qty += m.quantity;
         }
       }
 
-      for (const key in mutGroups) {
+      // Union seluruh key dari InventoryStock dan InventoryMutation agar stok tanpa mutasi tidak terlewat
+      const allKeys = new Set<string>([
+        ...Object.keys(mutGroups),
+        ...stocks.map((s) => `${s.productId}_${s.batchId || 'null'}`),
+      ]);
+
+      for (const key of allKeys) {
         const [pid, bid] = key.split('_');
-        const stock = stocks.find(s => s.productId === pid && (s.batchId || 'null') === bid);
+        const stock = stocks.find((s) => s.productId === pid && (s.batchId || 'null') === bid);
         const stockQty = stock ? stock.onHandQty : 0;
-        const mutQty = mutGroups[key].qty;
-        
+        const mutQty = mutGroups[key]?.qty || 0;
+
         if (Math.abs(stockQty - mutQty) > 0.001) {
-          const diffQty = stockQty - mutQty; 
-          const product = stock?.product || await prisma.product.findUnique({ where: { id: pid }, include: { branchPrices: { where: { branchId: clinic.id } }, masterProduct: true } });
+          const diffQty = stockQty - mutQty;
+          const product =
+            stock?.product ||
+            (await prisma.product.findUnique({
+              where: { id: pid },
+              include: { branchPrices: { where: { branchId: clinic.id } }, masterProduct: true },
+            }));
           if (!product) continue;
 
-          let unitCost = stock?.unitCost ?? product.purchasePrice ?? product.masterProduct?.purchasePrice ?? 0;
-          if (!unitCost && product.branchPrices?.length > 0) {
-             unitCost = product.branchPrices[0].purchasePrice || 0;
-          }
-          
+          const unitCost = resolveStockUnitCost({
+            branchId: clinic.id,
+            unitCost: stock?.unitCost,
+            batch: stock?.batch,
+            product,
+          });
+          const sellingPrice = resolveStockSellingPrice({
+            branchId: clinic.id,
+            sellingPrice: stock?.sellingPrice,
+            product,
+          });
+
           if (sysUser) {
             await prisma.inventoryMutation.create({
               data: {
@@ -1362,11 +1432,11 @@ export const syncInventoryPrices = async (req: Request, res: Response) => {
                 batchId: bid === 'null' ? null : bid,
                 type: 'ADJUSTMENT',
                 quantity: diffQty,
-                unitCost: unitCost,
-                sellingPrice: product.sellingPrice || 0,
+                unitCost,
+                sellingPrice,
                 notes: 'Auto-adjustment to reconcile physical stock with ledger',
-                userId: sysUser.id
-              }
+                userId: sysUser.id,
+              },
             });
             reconciliationCount++;
           }
@@ -1380,22 +1450,26 @@ export const syncInventoryPrices = async (req: Request, res: Response) => {
       where: {
         OR: [
           { referenceNo: { startsWith: 'INV-MUT-' } },
-          { referenceNo: { startsWith: 'OPENING-' } }
+          { referenceNo: { startsWith: 'OPENING-' } },
+          { referenceNo: { startsWith: 'ADJ-VAL-' } },
         ],
-        entryType: 'SYSTEM'
-      }
+        entryType: 'SYSTEM',
+      },
     });
     console.log(`[SyncInventoryPrices] Deleted ${deletedJournals.count} old inventory journals.`);
 
     // 4. Resync Ledger
     let journalsCreated = 0;
-    
-    // syncOpeningBalances REMOVED: It causes double accounting since syncAllInventoryToLedger 
-    // processes historical ADJUSTMENT mutations which already account for the opening balance!
-
-    // Re-run Mutations
     const retroResult = await syncAllInventoryToLedger();
     journalsCreated += retroResult.synced;
+
+    // 5. Pastikan saldo GL Persediaan sama persis 100% dengan Nilai Fisik Gudang di setiap klinik
+    for (const clinic of allClinics) {
+      const valSync = await syncClinicInventoryValuationToGL(clinic.id, {
+        reason: 'Penyelarasan Valuasi Persediaan ke Nilai Fisik Gudang (Sync Prices)',
+      });
+      journalsCreated += valSync.adjustedCoas;
+    }
 
     res.json({
       message: 'Sinkronisasi Harga Stok dan Jurnal Keuangan Berhasil!',
@@ -1404,8 +1478,8 @@ export const syncInventoryPrices = async (req: Request, res: Response) => {
         mutationUpdated: mutationUpdatedCount,
         oldJournalsDeleted: deletedJournals.count,
         newJournalsCreated: journalsCreated,
-        ledgerSyncErrors: retroResult.errors
-      }
+        ledgerSyncErrors: retroResult.errors,
+      },
     });
 
   } catch (error) {
@@ -1434,74 +1508,111 @@ export const reconcileInventoryStock = async (req: Request, res: Response) => {
     const branchId = (req.body?.branchId as string) || (req.query.branchId as string) || (req.headers['x-clinic-id'] as string);
     const productId = (req.body?.productId as string) || (req.query.productId as string);
 
-    if (branchId && productId) {
-      const summary: any = { checked: 0, resolved: 0, skipped: 0, notFound: 0, details: [] };
-      await prisma.$transaction(async (tx) => {
-        const stocks = await tx.inventoryStock.findMany({
-          where: {
-            branchId,
-            productId,
-            batchId: { not: null },
-          },
-          select: { batchId: true, onHandQty: true },
-        });
-
-        for (const s of stocks) {
-          if (!s.batchId) continue;
-          summary.checked++;
-          const batch = await tx.inventoryBatch.findUnique({
-            where: { id: s.batchId },
-            select: { id: true, currentQty: true, batchNumber: true },
-          });
-          if (!batch) { summary.notFound++; continue; }
-          if (batch.currentQty === s.onHandQty) { summary.skipped++; continue; }
-
-          await tx.inventoryBatch.update({
-            where: { id: batch.id },
-            data: { currentQty: s.onHandQty },
-          });
-          summary.resolved++;
-          summary.details.push({
-            batchId: batch.id,
-            batchNumber: batch.batchNumber,
-            productId,
-            from: batch.currentQty,
-            to: s.onHandQty,
-          });
-        }
-      });
-      res.json({ message: 'Rekonsiliasi batch selesai.', data: summary });
-      return;
-    }
-
-    // default: tanpa filter — scan semua batch yang punya record stock
     const result = await prisma.$transaction(async (tx) => {
       const stocks = await tx.inventoryStock.findMany({
-        where: { batchId: { not: null } },
-        select: { batchId: true, onHandQty: true, branchId: true },
+        where: {
+          ...(branchId ? { branchId } : {}),
+          ...(productId ? { productId } : {}),
+        },
+        include: {
+          batch: true,
+          product: {
+            include: {
+              branchPrices: branchId ? { where: { branchId } } : true,
+              masterProduct: true,
+            },
+          },
+        },
       });
 
-      const summary = { checked: 0, resolved: 0, skipped: 0, notFound: 0 };
+      const summary: any = {
+        checked: 0,
+        resolved: 0,
+        pricesFixed: 0,
+        productsSynced: 0,
+        glAdjustedCoas: 0,
+        skipped: 0,
+        notFound: 0,
+        details: [],
+      };
+
+      const affectedBranches = new Set<string>();
+      const productsByBranch = new Map<string, Set<string>>();
+
       for (const s of stocks) {
+        affectedBranches.add(s.branchId);
+        if (!productsByBranch.has(s.branchId)) {
+          productsByBranch.set(s.branchId, new Set());
+        }
+        productsByBranch.get(s.branchId)!.add(s.productId);
+
+        // 1. Backfill unitCost / sellingPrice jika masih 0
+        const resolvedCost = resolveStockUnitCost(s);
+        const resolvedSell = resolveStockSellingPrice(s);
+        if ((s.unitCost === 0 && resolvedCost > 0) || (s.sellingPrice === 0 && resolvedSell > 0)) {
+          await tx.inventoryStock.update({
+            where: { id: s.id },
+            data: {
+              unitCost: s.unitCost > 0 ? s.unitCost : resolvedCost,
+              sellingPrice: s.sellingPrice > 0 ? s.sellingPrice : resolvedSell,
+            },
+          });
+          summary.pricesFixed++;
+        }
+
+        // 2. Selaraskan batch.currentQty dengan stock.onHandQty
         if (!s.batchId) continue;
         summary.checked++;
-        const batch = await tx.inventoryBatch.findUnique({
-          where: { id: s.batchId },
-          select: { id: true, currentQty: true },
-        });
-        if (!batch) { summary.notFound++; continue; }
-        if (batch.currentQty === s.onHandQty) { summary.skipped++; continue; }
+        const batch = s.batch;
+        if (!batch) {
+          summary.notFound++;
+          continue;
+        }
+        if (batch.currentQty === s.onHandQty && (batch.purchasePrice > 0 || resolvedCost === 0)) {
+          summary.skipped++;
+          continue;
+        }
+
         await tx.inventoryBatch.update({
           where: { id: batch.id },
-          data: { currentQty: s.onHandQty },
+          data: {
+            currentQty: s.onHandQty,
+            ...(batch.purchasePrice === 0 && resolvedCost > 0 ? { purchasePrice: resolvedCost } : {}),
+          },
         });
         summary.resolved++;
+        summary.details.push({
+          batchId: batch.id,
+          batchNumber: batch.batchNumber,
+          productId: s.productId,
+          from: batch.currentQty,
+          to: s.onHandQty,
+        });
       }
+
+      // 3. Selaraskan Product.quantity dengan sum(InventoryStock.onHandQty)
+      for (const [bId, prodSet] of productsByBranch.entries()) {
+        await InventoryService.syncMultipleProductsQuantity(tx, Array.from(prodSet), bId);
+        summary.productsSynced += prodSet.size;
+      }
+
+      // 4. Selaraskan Buku Besar (GL) Persediaan dengan Nilai Aset Fisik Gudang
+      if (!productId) {
+        const targetBranches = branchId ? [branchId] : Array.from(affectedBranches);
+        for (const bId of targetBranches) {
+          const glSync = await syncClinicInventoryValuationToGL(bId, {
+            tx,
+            reason: 'Rekonsiliasi Otomatis Stok & Buku Besar Persediaan',
+          });
+          summary.glAdjustedCoas += glSync.adjustedCoas;
+        }
+      }
+
       return summary;
-    });
+    }, { timeout: 60000 });
 
     res.json({
-      message: 'Rekonsiliasi stok selesai.',
+      message: 'Rekonsiliasi stok, batch, dan buku besar selesai.',
       data: result,
     });
   } catch (error) {

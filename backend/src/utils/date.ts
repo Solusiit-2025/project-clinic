@@ -21,21 +21,40 @@ export const getJakartaDateString = (date: Date = new Date()): string => {
 export const parseLocalDate = (dateStr: string, isEnd: boolean = false): Date => {
   if (!dateStr || dateStr.trim() === '') {
      const jakartaToday = getJakartaDateString();
-     // Append +07:00 so the created Date represents this exact time globally
-     const d = new Date(`${jakartaToday}T00:00:00+07:00`);
-     if (isEnd) {
-       // Safe way to get end of day (23:59:59.999)
-       return new Date(d.getTime() + 24 * 60 * 60 * 1000 - 1);
-     }
-     return d;
+     const time = isEnd ? '23:59:59.999+07:00' : '00:00:00.000+07:00';
+     return new Date(`${jakartaToday}T${time}`);
   }
   
   if (dateStr.includes('T') && (dateStr.includes('Z') || dateStr.includes('+'))) {
     return new Date(dateStr);
   }
 
-  const time = isEnd ? '23:59:59+07:00' : '00:00:00+07:00';
-  return new Date(`${dateStr}T${time}`);
+  const cleanDate = dateStr.trim().slice(0, 10);
+  const time = isEnd ? '23:59:59.999+07:00' : '00:00:00.000+07:00';
+  return new Date(`${cleanDate}T${time}`);
+};
+
+/**
+ * Konversi timestamp ke tanggal kalender WIB (disimpan sebagai UTC midnight dari tanggal WIB tersebut)
+ * sehingga selalu berada di dalam rentang [00:00:00.000+07:00, 23:59:59.999+07:00] pada hari yang sama.
+ */
+export const toWIBDate = (utcDate: Date = new Date()): Date => {
+  const jkt = getJakartaDate(utcDate);
+  return new Date(Date.UTC(jkt.getUTCFullYear(), jkt.getUTCMonth(), jkt.getUTCDate()));
+};
+
+/**
+ * Menghasilkan rentang awal dan akhir bulan dalam zona waktu WIB (+07:00)
+ */
+export const getJakartaMonthRange = (year: number, monthZeroIndexed: number): { start: Date; end: Date } => {
+  const yyyy = String(year);
+  const mm = String(monthZeroIndexed + 1).padStart(2, '0');
+  const lastDay = new Date(Date.UTC(year, monthZeroIndexed + 1, 0)).getUTCDate();
+  const dd = String(lastDay).padStart(2, '0');
+  return {
+    start: new Date(`${yyyy}-${mm}-01T00:00:00.000+07:00`),
+    end: new Date(`${yyyy}-${mm}-${dd}T23:59:59.999+07:00`),
+  };
 };
 
 export const getJakartaDateRef = (date: Date = new Date()): string => {

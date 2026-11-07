@@ -1,15 +1,11 @@
 import { Request, Response } from 'express';
 import { prisma } from '../lib/prisma';
-import { syncInventoryToLedger } from '../services/inventoryLedger.service';
+import {
+  syncInventoryToLedger,
+  syncClinicInventoryValuationToGL,
+} from '../services/inventoryLedger.service';
 import { InventoryService } from '../services/inventory.service';
-
-/** Konversi ke tanggal WIB (UTC midnight) agar konsisten dengan semua jurnal */
-function toWIBDate(utcDate: Date = new Date()): Date {
-  const WIB_OFFSET_MS = 7 * 60 * 60 * 1000
-  const wibMs = utcDate.getTime() + WIB_OFFSET_MS
-  const wib = new Date(wibMs)
-  return new Date(Date.UTC(wib.getUTCFullYear(), wib.getUTCMonth(), wib.getUTCDate()))
-}
+import { toWIBDate } from '../utils/date';
 
 // Get all direct purchases
 export const getDirectPurchases = async (req: Request, res: Response) => {
@@ -230,7 +226,8 @@ export const postDirectPurchase = async (req: Request, res: Response) => {
           referenceId: purchase.id,
           notes: `Direct purchase by ${purchase.employeeName}`,
           skipSync: true,
-          fromReserved: false
+          fromReserved: false,
+          preferredBatchId: item.batchId || null,
         });
 
         deductedProductIds.push(item.productId);
@@ -257,13 +254,18 @@ export const postDirectPurchase = async (req: Request, res: Response) => {
         }
       }
 
+      await syncClinicInventoryValuationToGL(clinicId, {
+        tx: tx as any,
+        reason: `Pembelian Obat Karyawan ${purchase.purchaseNo}`,
+      });
+
       // 2. Create Revenue Journal Entry
       const description = `Penjualan Obat Karyawan - ${purchase.purchaseNo} (${purchase.employeeName})`;
       const grossAmount = purchase.totalAmount + (purchase.discount || 0);
 
       await tx.journalEntry.create({
         data: {
-          date: purchase.purchaseDate,
+          date: toWIBDate(purchase.purchaseDate),
           description,
           referenceNo: purchase.purchaseNo,
           entryType: 'SYSTEM',

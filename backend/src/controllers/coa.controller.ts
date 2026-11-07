@@ -2,6 +2,7 @@ import { Request, Response } from 'express'
 import { prisma } from '../lib/prisma'
 import { getPaginationOptions, PaginatedResult } from '../utils/pagination'
 import { AccountCategory, AccountType } from '@prisma/client'
+import { roundCurrency } from '../utils/currency'
 
 /**
  * Get all Chart of Accounts with filtering and hierarchy
@@ -145,37 +146,41 @@ export const getCoaBalances = async (req: Request, res: Response) => {
     const { clinicId } = req.query
     const targetClinicId = clinicId ? String(clinicId) : (isAdminView ? undefined : currentClinicId)
 
-    const accounts = await prisma.chartOfAccount.findMany({
-      where: {
-        accountType: 'DETAIL',
-        ...(targetClinicId ? { OR: [{ clinicId: targetClinicId }, { clinicId: null }] } : {})
-      }
-    })
-
-    const balances = await Promise.all(accounts.map(async (acc) => {
-      const aggregates = await prisma.journalDetail.aggregate({
+    const [accounts, aggregates] = await Promise.all([
+      prisma.chartOfAccount.findMany({
         where: {
-          coaId: acc.id,
+          accountType: 'DETAIL',
+          ...(targetClinicId ? { OR: [{ clinicId: targetClinicId }, { clinicId: null }] } : {})
+        }
+      }),
+      prisma.journalDetail.groupBy({
+        by: ['coaId'],
+        where: {
           journalEntry: {
             ...(targetClinicId ? { clinicId: targetClinicId } : {})
           }
         },
         _sum: { debit: true, credit: true }
       })
+    ])
 
-      const totalDebit = (aggregates._sum.debit || 0)
-      const totalCredit = (aggregates._sum.credit || 0)
+    const aggregateMap = new Map(aggregates.map(a => [a.coaId, a._sum]))
+
+    const balances = accounts.map((acc) => {
+      const sums = aggregateMap.get(acc.id) || { debit: 0, credit: 0 }
+      const totalDebit = sums.debit || 0
+      const totalCredit = sums.credit || 0
       const net = totalDebit - totalCredit
-      
+
       let balance = 0
       if (acc.category === 'ASSET' || acc.category === 'EXPENSE') {
-        balance = acc.openingBalance + net
+        balance = roundCurrency(acc.openingBalance + net)
       } else {
-        balance = acc.openingBalance + (totalCredit - totalDebit)
+        balance = roundCurrency(acc.openingBalance + (totalCredit - totalDebit))
       }
 
       return { id: acc.id, code: acc.code, balance }
-    }))
+    })
 
     res.json(balances)
   } catch (e: any) {

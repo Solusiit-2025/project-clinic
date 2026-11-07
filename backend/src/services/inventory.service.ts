@@ -1,13 +1,24 @@
 import { prisma } from '../lib/prisma';
 import { Prisma } from '@prisma/client';
+import { resolveStockUnitCost, resolveStockSellingPrice } from '../utils/inventoryValuation';
+import { CacheService } from '../lib/cache';
+
+function roundStockQty(val: number): number {
+  return Math.round((Number(val) + Number.EPSILON) * 10000) / 10000;
+}
 
 export class InventoryService {
   /**
    * Calculate available stock for a product in a specific branch.
    * Available = Sum(onHandQty) - Sum(reservedQty)
    */
-  static async getAvailableStock(productId: string, branchId: string) {
-    const stocks = await prisma.inventoryStock.aggregate({
+  static async getAvailableStock(
+    productId: string,
+    branchId: string,
+    tx?: Prisma.TransactionClient
+  ) {
+    const client = tx || prisma;
+    const stocks = await client.inventoryStock.aggregate({
       where: { productId, branchId },
       _sum: {
         onHandQty: true,
@@ -15,13 +26,13 @@ export class InventoryService {
       },
     });
 
-    const totalOnHand = stocks._sum.onHandQty || 0;
-    const totalReserved = stocks._sum.reservedQty || 0;
+    const totalOnHand = roundStockQty(stocks._sum.onHandQty || 0);
+    const totalReserved = roundStockQty(stocks._sum.reservedQty || 0);
 
     return {
       totalOnHand,
       totalReserved,
-      totalAvailable: Math.max(0, totalOnHand - totalReserved),
+      totalAvailable: Math.max(0, roundStockQty(totalOnHand - totalReserved)),
     };
   }
 
@@ -29,45 +40,70 @@ export class InventoryService {
    * Pick batches for stock out using FEFO (First Expiry First Out) logic.
    *
    * Urutan pengambilan:
+   *  0. Jika preferredBatchId disertakan dan stoknya tersedia, ambil dari batch tersebut dulu.
    *  1. inventoryStock batchId=NULL (stok lama tanpa batch — dianggap paling tua, habiskan dulu)
-   *  2. inventoryBatch diurutkan expiryDate ASC (yang paling dekat expired diambil duluan)
-   *
-   * Dengan urutan ini, stok lama yang masuk via opname tanpa batch akan selalu
-   * habis lebih dulu sebelum batch baru (OPN-xxx) disentuh — FIFO tetap terjaga.
+   *  2. inventoryBatch yang BELUM kedaluwarsa diurutkan expiryDate ASC (FEFO)
+   *  3. inventoryBatch yang sudah lewat expiryDate (fallback terakhir jika stok hanya ada di batch tersebut)
    */
   static async pickBatchesFIFO(
-    productId: string, 
-    branchId: string, 
-    quantityNeeded: number, 
-    tx?: Prisma.TransactionClient, 
+    productId: string,
+    branchId: string,
+    quantityNeeded: number,
+    tx?: Prisma.TransactionClient,
     productName?: string,
-    defaultPurchasePrice: number = 0
+    defaultPurchasePrice: number = 0,
+    preferredBatchId?: string | null
   ) {
     const client = tx || prisma;
 
-    let remaining = quantityNeeded;
+    let remaining = roundStockQty(quantityNeeded);
     const picks: { batchId: string | null; quantity: number; purchasePrice: number }[] = [];
+    const pickedStockIds = new Set<string>();
 
-    // ── LANGKAH 1: Ambil stok NULL-batch dulu (stok lama, paling prioritas) ──
-    const nullStock = await client.inventoryStock.findFirst({
-      where: { productId, branchId, batchId: null, onHandQty: { gt: 0 } }
-    });
-
-    if (nullStock && remaining > 0) {
-      const take = Math.min(nullStock.onHandQty, remaining);
-      picks.push({
-        batchId: null,
-        quantity: take,
-        purchasePrice: nullStock.unitCost > 0 ? nullStock.unitCost : defaultPurchasePrice
+    // ── LANGKAH 0: Jika preferredBatchId diminta secara spesifik ──
+    if (preferredBatchId && remaining > 0) {
+      const prefStock = await client.inventoryStock.findFirst({
+        where: { productId, branchId, batchId: preferredBatchId, onHandQty: { gt: 0 } },
+        include: { batch: true },
       });
-      remaining -= take;
+      if (prefStock) {
+        const take = roundStockQty(Math.min(prefStock.onHandQty, remaining));
+        const batchCost = prefStock.batch?.purchasePrice || 0;
+        const cost =
+          prefStock.unitCost > 0
+            ? prefStock.unitCost
+            : batchCost > 0
+            ? batchCost
+            : defaultPurchasePrice;
+        picks.push({
+          batchId: prefStock.batchId,
+          quantity: take,
+          purchasePrice: cost,
+        });
+        pickedStockIds.add(prefStock.id);
+        remaining = roundStockQty(remaining - take);
+      }
     }
 
-    // ── LANGKAH 2: Ambil dari batch (FEFO: expiryDate ASC) ──
-    // Sumber kebenaran stok adalah `inventoryStock.onHandQty` (product.quantity dihitung darinya).
-    // `inventoryBatch.currentQty` hanya referensi/denormalized dan bisa tertinggal, jadi JANGAN
-    // dipakai untuk menentukan jumlah penarikan — gunakan record inventoryStock per-batch agar
-    // tidak terjadi "Kritikal: Record Stok tidak cukup" padahal stok sebenarnya tersedia.
+    // ── LANGKAH 1: Ambil stok NULL-batch dulu (stok lama, paling prioritas) ──
+    if (remaining > 0) {
+      const nullStock = await client.inventoryStock.findFirst({
+        where: { productId, branchId, batchId: null, onHandQty: { gt: 0 } },
+      });
+
+      if (nullStock && !pickedStockIds.has(nullStock.id)) {
+        const take = roundStockQty(Math.min(nullStock.onHandQty, remaining));
+        picks.push({
+          batchId: null,
+          quantity: take,
+          purchasePrice: nullStock.unitCost > 0 ? nullStock.unitCost : defaultPurchasePrice,
+        });
+        pickedStockIds.add(nullStock.id);
+        remaining = roundStockQty(remaining - take);
+      }
+    }
+
+    // ── LANGKAH 2: Ambil dari batch (FEFO: non-expired expiryDate ASC, lalu expired) ──
     if (remaining > 0) {
       const batchStocks = await client.inventoryStock.findMany({
         where: {
@@ -79,30 +115,39 @@ export class InventoryService {
         include: { batch: true },
       });
 
+      const nowMs = Date.now();
       batchStocks.sort((a, b) => {
-        const ea = a.batch?.expiryDate || new Date(0);
-        const eb = b.batch?.expiryDate || new Date(0);
-        return ea.getTime() - eb.getTime();
+        const ea = a.batch?.expiryDate ? new Date(a.batch.expiryDate).getTime() : 0;
+        const eb = b.batch?.expiryDate ? new Date(b.batch.expiryDate).getTime() : 0;
+        const aExpired = ea > 0 && ea < nowMs;
+        const bExpired = eb > 0 && eb < nowMs;
+        if (aExpired !== bExpired) {
+          return aExpired ? 1 : -1; // Utamakan batch yang belum expired
+        }
+        return ea - eb;
       });
 
       for (const s of batchStocks) {
         if (remaining <= 0) break;
-        const take = Math.min(s.onHandQty, remaining);
+        if (pickedStockIds.has(s.id)) continue;
+        const take = roundStockQty(Math.min(s.onHandQty, remaining));
         const batchCost = s.batch?.purchasePrice || 0;
-        const cost = s.unitCost > 0 ? s.unitCost : (batchCost > 0 ? batchCost : defaultPurchasePrice);
+        const cost =
+          s.unitCost > 0 ? s.unitCost : batchCost > 0 ? batchCost : defaultPurchasePrice;
         picks.push({
           batchId: s.batchId,
           quantity: take,
           purchasePrice: cost,
         });
-        remaining -= take;
+        pickedStockIds.add(s.id);
+        remaining = roundStockQty(remaining - take);
       }
     }
 
-    if (remaining > 0) {
-      const totalAvailable = quantityNeeded - remaining;
+    if (remaining > 0.0001) {
+      const totalAvailable = roundStockQty(quantityNeeded - remaining);
       throw new Error(
-        `Stok ${productName || 'Produk'} tidak mencukupi (Tersisa: ${totalAvailable}, Diminta: ${quantityNeeded}).`
+        `Stok ${productName || 'Produk'} tidak mencukupi (Tersisa: ${totalAvailable}, Diminta: ${roundStockQty(quantityNeeded)}).`
       );
     }
 
@@ -125,21 +170,44 @@ export class InventoryService {
       notes?: string;
       skipSync?: boolean;
       fromReserved?: boolean;
+      preferredBatchId?: string | null;
     }
   ) {
-    // 0. Fetch product with Row-Level Locking (Implicit in transaction) to ensure data stability
+    const cleanQuantity = roundStockQty(data.quantity);
+    if (cleanQuantity <= 0) return [];
+
+    // 0. Fetch product with full pricing fallback (branchPrices & masterProduct) to ensure accurate COGS
     const product = await tx.product.findUnique({
       where: { id: data.productId },
-      select: { productName: true, purchasePrice: true, sellingPrice: true }
+      select: {
+        productName: true,
+        purchasePrice: true,
+        sellingPrice: true,
+        branchPrices: {
+          where: { branchId: data.branchId },
+          select: { branchId: true, purchasePrice: true, sellingPrice: true },
+        },
+        masterProduct: {
+          select: { purchasePrice: true, sellingPrice: true },
+        },
+      },
     });
 
-    const picks = await this.pickBatchesFIFO(data.productId, data.branchId, data.quantity, tx, product?.productName, product?.purchasePrice || 0);
+    const fallbackPurchasePrice = resolveStockUnitCost({ branchId: data.branchId, product });
+    const fallbackSellingPrice = resolveStockSellingPrice({ branchId: data.branchId, product });
+
+    const picks = await this.pickBatchesFIFO(
+      data.productId,
+      data.branchId,
+      cleanQuantity,
+      tx,
+      product?.productName,
+      fallbackPurchasePrice,
+      data.preferredBatchId
+    );
 
     for (const pick of picks) {
       // 1. Update Batch currentQty (Skip if global stock)
-      // `inventoryStock.onHandQty` adalah sumber kebenaran; `inventoryBatch.currentQty` adalah
-      // mirror yang bisa tertinggal. Jangan hard-fail saat mirror tertinggal — cukup kurangi
-      // (dibatasi >= 0) agar tetap sinkron dengan penarikan yang sudah dihitung dari inventoryStock.
       if (pick.batchId) {
         const batch = await tx.inventoryBatch.findUnique({ where: { id: pick.batchId } });
         if (!batch) {
@@ -148,22 +216,26 @@ export class InventoryService {
 
         await tx.inventoryBatch.update({
           where: { id: pick.batchId },
-          data: { currentQty: Math.max(0, batch.currentQty - pick.quantity) },
+          data: { currentQty: Math.max(0, roundStockQty(batch.currentQty - pick.quantity)) },
         });
       }
 
       // 2. Update InventoryStock (per batch if exists, or global)
       const stock = await tx.inventoryStock.findFirst({
-        where: { branchId: data.branchId, productId: data.productId, batchId: pick.batchId }
+        where: { branchId: data.branchId, productId: data.productId, batchId: pick.batchId },
       });
 
-      if (!stock || stock.onHandQty < pick.quantity) {
-          throw new Error(`Kritikal: Record Stok obat ${product?.productName || 'Tidak diketahui'} (Batch ${pick.batchId || 'Tanpa Batch'}) tidak cukup. Stok tersedia: ${stock?.onHandQty || 0}.`);
+      if (!stock || roundStockQty(stock.onHandQty) < pick.quantity) {
+        throw new Error(
+          `Kritikal: Record Stok obat ${product?.productName || 'Tidak diketahui'} (Batch ${
+            pick.batchId || 'Tanpa Batch'
+          }) tidak cukup. Stok tersedia: ${stock?.onHandQty || 0}.`
+        );
       }
 
       await tx.inventoryStock.update({
         where: { id: stock.id },
-        data: { onHandQty: { decrement: pick.quantity } },
+        data: { onHandQty: Math.max(0, roundStockQty(stock.onHandQty - pick.quantity)) },
       });
 
       // 3. Record Mutation
@@ -179,31 +251,37 @@ export class InventoryService {
           notes: data.notes,
           userId: data.userId,
           unitCost: pick.purchasePrice,
-          sellingPrice: product?.sellingPrice || 0
+          sellingPrice: fallbackSellingPrice,
         },
       });
       // Simpan mutation ID di pick agar caller bisa sync ke GL
       (pick as any).mutationId = newMutation.id;
     }
 
-    // 4. Update Reserved Quantity if needed
+    // 4. Update Reserved Quantity if needed (reduce across all stock rows with reservedQty > 0)
     if (data.fromReserved) {
-      const stock = await tx.inventoryStock.findFirst({
-        where: { productId: data.productId, branchId: data.branchId, batchId: null },
-        select: { id: true, reservedQty: true }
+      let remReserved = cleanQuantity;
+      const reservedStocks = await tx.inventoryStock.findMany({
+        where: { productId: data.productId, branchId: data.branchId, reservedQty: { gt: 0 } },
+        orderBy: { batchId: 'asc' }, // null batch first
       });
-      if (stock) {
+      for (const rs of reservedStocks) {
+        if (remReserved <= 0) break;
+        const deductRes = roundStockQty(Math.min(rs.reservedQty, remReserved));
         await tx.inventoryStock.update({
-          where: { id: stock.id },
-          data: { reservedQty: Math.max(0, stock.reservedQty - data.quantity) }
+          where: { id: rs.id },
+          data: { reservedQty: Math.max(0, roundStockQty(rs.reservedQty - deductRes)) },
         });
+        remReserved = roundStockQty(remReserved - deductRes);
       }
     }
 
-    // 5. Sycnronize total quantity back to Product table (if not skipped)
+    // 5. Synchronize total quantity back to Product table (if not skipped)
     if (!data.skipSync) {
       await this.syncProductQuantity(tx, data.productId, data.branchId);
     }
+
+    CacheService.delByPrefix('inv_sync_guard:');
 
     return picks;
   }
@@ -283,20 +361,39 @@ export class InventoryService {
     referenceId?: string,
     notes?: string
   ) {
-    const availability = await this.getAvailableStock(productId, branchId);
-    
-    if (availability.totalAvailable < quantity) {
-      throw new Error(`Gagal reservasi: Stok tersedia (${availability.totalAvailable}) tidak cukup.`);
-    }
+    const cleanQty = roundStockQty(quantity);
+    if (cleanQty <= 0) return;
+
+    const availability = await this.getAvailableStock(productId, branchId, tx);
 
     const product = await tx.product.findUnique({
       where: { id: productId },
-      select: { purchasePrice: true, sellingPrice: true }
+      select: {
+        productName: true,
+        purchasePrice: true,
+        sellingPrice: true,
+        branchPrices: {
+          where: { branchId },
+          select: { branchId: true, purchasePrice: true, sellingPrice: true },
+        },
+        masterProduct: {
+          select: { purchasePrice: true, sellingPrice: true },
+        },
+      },
     });
+
+    if (availability.totalAvailable < cleanQty) {
+      throw new Error(
+        `Gagal reservasi ${product?.productName || 'Obat'}: Stok tersedia (${availability.totalAvailable}) tidak cukup (dibutuhkan: ${cleanQty}).`
+      );
+    }
+
+    const unitCost = resolveStockUnitCost({ branchId, product });
+    const sellingPrice = resolveStockSellingPrice({ branchId, product });
 
     // Ensure a global stock record (batchId: null) exists to track reservations
     const existingGlobal = await tx.inventoryStock.findFirst({
-      where: { productId, branchId, batchId: null }
+      where: { productId, branchId, batchId: null },
     });
 
     if (!existingGlobal) {
@@ -306,13 +403,15 @@ export class InventoryService {
           branchId,
           batchId: null,
           onHandQty: 0,
-          reservedQty: quantity
-        }
+          reservedQty: cleanQty,
+          unitCost,
+          sellingPrice,
+        },
       });
     } else {
       await tx.inventoryStock.update({
         where: { id: existingGlobal.id },
-        data: { reservedQty: { increment: quantity } }
+        data: { reservedQty: roundStockQty(existingGlobal.reservedQty + cleanQty) },
       });
     }
 
@@ -322,17 +421,17 @@ export class InventoryService {
         branchId,
         productId,
         type: 'RESERVE',
-        quantity,
+        quantity: cleanQty,
         referenceType: 'DISPENSING',
         referenceId,
         notes: notes || 'Reservasi stok untuk penyiapan obat',
-        userId,
-        unitCost: product?.purchasePrice || 0,
-        sellingPrice: product?.sellingPrice || 0
-      }
+        userId: userId || 'SYSTEM',
+        unitCost,
+        sellingPrice,
+      },
     });
 
-    console.log(`[InventoryService] Reserved ${quantity} units for Product ${productId} in Branch ${branchId}`);
+    console.log(`[InventoryService] Reserved ${cleanQty} units for Product ${productId} in Branch ${branchId}`);
   }
 
   /**
@@ -347,38 +446,59 @@ export class InventoryService {
     referenceId?: string,
     notes?: string
   ) {
-    const stock = await tx.inventoryStock.findFirst({
-      where: { productId, branchId, batchId: null },
-      select: { id: true, reservedQty: true }
+    const cleanQty = roundStockQty(quantity);
+    if (cleanQty <= 0) return;
+
+    let remRelease = cleanQty;
+    const reservedStocks = await tx.inventoryStock.findMany({
+      where: { productId, branchId, reservedQty: { gt: 0 } },
+      orderBy: { batchId: 'asc' },
     });
-    if (stock) {
+
+    for (const rs of reservedStocks) {
+      if (remRelease <= 0) break;
+      const releaseAmt = roundStockQty(Math.min(rs.reservedQty, remRelease));
       await tx.inventoryStock.update({
-        where: { id: stock.id },
-        data: { reservedQty: Math.max(0, stock.reservedQty - quantity) }
+        where: { id: rs.id },
+        data: { reservedQty: Math.max(0, roundStockQty(rs.reservedQty - releaseAmt)) },
       });
+      remRelease = roundStockQty(remRelease - releaseAmt);
     }
-    
+
     const product = await tx.product.findUnique({
       where: { id: productId },
-      select: { purchasePrice: true, sellingPrice: true }
+      select: {
+        purchasePrice: true,
+        sellingPrice: true,
+        branchPrices: {
+          where: { branchId },
+          select: { branchId: true, purchasePrice: true, sellingPrice: true },
+        },
+        masterProduct: {
+          select: { purchasePrice: true, sellingPrice: true },
+        },
+      },
     });
-    
+
+    const unitCost = resolveStockUnitCost({ branchId, product });
+    const sellingPrice = resolveStockSellingPrice({ branchId, product });
+
     // 1. Log Mutation for History
     await tx.inventoryMutation.create({
       data: {
         branchId,
         productId,
         type: 'UNRESERVE',
-        quantity,
+        quantity: cleanQty,
         referenceType: 'DISPENSING',
         referenceId,
         notes: notes || 'Pelepasan reservasi (pembatalan/perubahan)',
-        userId,
-        unitCost: product?.purchasePrice || 0,
-        sellingPrice: product?.sellingPrice || 0
-      }
+        userId: userId || 'SYSTEM',
+        unitCost,
+        sellingPrice,
+      },
     });
 
-    console.log(`[InventoryService] Released reservation of ${quantity} units for Product ${productId}`);
+    console.log(`[InventoryService] Released reservation of ${cleanQty} units for Product ${productId}`);
   }
 }

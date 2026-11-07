@@ -2,6 +2,7 @@ import { Request, Response, NextFunction } from 'express'
 import jwt from 'jsonwebtoken'
 import { prisma } from '../lib/prisma'
 import { Role } from '@prisma/client'
+import { CacheService } from '../lib/cache'
 
 const JWT_SECRET = process.env.JWT_SECRET
 if (!JWT_SECRET) {
@@ -33,15 +34,22 @@ export async function authMiddleware(req: any, res: Response, next: NextFunction
     // Verify — throws TokenExpiredError or JsonWebTokenError
     const decoded = jwt.verify(token, jwtSecret) as any
 
-    const user = await prisma.user.findUnique({
-      where: { id: decoded.id },
-      include: {
-        doctor: true,
-        clinics: { include: { clinic: true } },
-      },
-    })
+    // Fetch user with in-memory cache (TTL: 120 seconds)
+    const user = await CacheService.getOrSet(
+      `auth:user:${decoded.id}`,
+      () =>
+        prisma.user.findUnique({
+          where: { id: decoded.id },
+          include: {
+            doctor: true,
+            clinics: { include: { clinic: true } },
+          },
+        }),
+      120
+    )
 
     if (!user || !user.isActive) {
+      CacheService.invalidateUser(decoded.id)
       res.clearCookie('auth_token', { path: '/' })
       return res.status(401).json({
         message: 'Sesi tidak valid atau akun dinonaktifkan.',
@@ -49,15 +57,31 @@ export async function authMiddleware(req: any, res: Response, next: NextFunction
       })
     }
 
-    const { password: _, doctor, clinics: userClinics, ...userWithoutPassword } = user as any
-    const clinics = userClinics.map((uc: any) => uc.clinic)
+    // Check Guest Doctor Account Expiry if applicable
+    if (user.isGuestAccount && user.guestExpiryDate && new Date(user.guestExpiryDate) < new Date()) {
+      CacheService.invalidateUser(decoded.id)
+      res.clearCookie('auth_token', { path: '/' })
+      return res.status(401).json({
+        message: 'Masa aktif akun Dokter Tamu telah berakhir.',
+        code: 'GUEST_EXPIRED',
+      })
+    }
 
-    // Fetch permissions for the user's role
-    const permissions = await prisma.rolePermission.findMany({
-      where: { role: user.role, canAccess: true },
-      select: { module: true }
-    })
-    const allowedModules = permissions.map(p => p.module)
+    const { password: _, doctor, clinics: userClinics, ...userWithoutPassword } = user as any
+    const clinics = (userClinics || []).map((uc: any) => uc.clinic)
+
+    // Fetch permissions for the user's role with in-memory cache (TTL: 300 seconds)
+    const allowedModules = await CacheService.getOrSet(
+      `auth:role:${user.role}`,
+      async () => {
+        const permissions = await prisma.rolePermission.findMany({
+          where: { role: user.role, canAccess: true },
+          select: { module: true },
+        })
+        return permissions.map((p) => p.module)
+      },
+      300
+    )
 
     req.user = {
       ...userWithoutPassword,

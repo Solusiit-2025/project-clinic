@@ -34,6 +34,10 @@
 
 import { Prisma } from '@prisma/client'
 import { prisma } from '../lib/prisma'
+import { CacheService } from '../lib/cache'
+import { roundCurrency } from '../utils/currency'
+import { classifyInventoryCategory, resolveStockUnitCost, resolveStockSellingPrice } from '../utils/inventoryValuation'
+import { InventoryService } from './inventory.service'
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -91,12 +95,14 @@ async function resolveAccount(
     return { id: sysAccount.coa.id, code: sysAccount.coa.code, name: sysAccount.coa.name }
   }
 
-  // 2. Fallback ke kode COA langsung
+  // 2. Fallback ke kode COA langsung (mendukung kode spesifik klinik seperti 2-1101-K001)
   const coa = await tx.chartOfAccount.findFirst({
     where: {
-      code: fallbackCode,
+      code: { startsWith: fallbackCode },
+      accountType: 'DETAIL',
       OR: [{ clinicId }, { clinicId: null }],
     },
+    orderBy: [{ clinicId: 'desc' }, { code: 'asc' }],
   })
 
   if (!coa) {
@@ -115,8 +121,9 @@ async function resolveAccount(
  *
  * Key priority (tiered fallback):
  *   INVENTORY_MEDICINE / INVENTORY_ALKES / INVENTORY_SKINCARE
- *   → INVENTORY_ACCOUNT  (key lama yang sudah ada di DB)
- *   → COA by code (1-1301 / 1-1302 / 1-1303)
+ *   → COA spesifik kategori (1-1301 / 1-1302 / 1-1303)
+ *   → INVENTORY_ACCOUNT (key lama yang sudah ada di DB)
+ *   → COA fallback 1-1301
  */
 export async function resolveInventoryAccount(
   tx: Prisma.TransactionClient,
@@ -137,33 +144,10 @@ export async function resolveInventoryAccount(
     },
   })
 
-  const categoryRaw = (
-    product?.masterProduct?.productCategory?.categoryName || ''
-  ).toLowerCase()
+  const categoryName = product?.masterProduct?.productCategory?.categoryName || ''
+  const { coaCode, systemKey: specificKey } = classifyInventoryCategory(categoryName)
 
-  // Mapping kategori → kode COA + system key spesifik
-  let coaCode = '1-1301' // Default: Persediaan Obat-obatan
-  let specificKey = 'INVENTORY_MEDICINE'
-
-  if (
-    categoryRaw.includes('alkes') ||
-    categoryRaw.includes('medical') ||
-    categoryRaw.includes('kesehatan') ||
-    categoryRaw.includes('equipment')
-  ) {
-    coaCode = '1-1302'
-    specificKey = 'INVENTORY_ALKES'
-  } else if (
-    categoryRaw.includes('skincare') ||
-    categoryRaw.includes('skin') ||
-    categoryRaw.includes('kosmetik') ||
-    categoryRaw.includes('kecantikan')
-  ) {
-    coaCode = '1-1303'
-    specificKey = 'INVENTORY_SKINCARE'
-  }
-
-  // Tier 1: coba key spesifik per kategori (INVENTORY_MEDICINE, dll.)
+  // Tier 1: coba key spesifik per kategori (INVENTORY_MEDICINE, INVENTORY_ALKES, INVENTORY_SKINCARE)
   const specificSysAcc = await tx.systemAccount.findFirst({
     where: {
       key: specificKey,
@@ -176,7 +160,20 @@ export async function resolveInventoryAccount(
     return { id: specificSysAcc.coa.id, code: specificSysAcc.coa.code, name: specificSysAcc.coa.name }
   }
 
-  // Tier 2: fallback ke INVENTORY_ACCOUNT (key lama yang sudah ada di DB)
+  // Tier 2: cari langsung COA spesifik kategori (1-1301 / 1-1302 / 1-1303, termasuk akhiran -K001)
+  const categoryCoa = await tx.chartOfAccount.findFirst({
+    where: {
+      code: { startsWith: coaCode },
+      accountType: 'DETAIL',
+      OR: [{ clinicId }, { clinicId: null }],
+    },
+    orderBy: [{ clinicId: 'desc' }, { code: 'asc' }],
+  })
+  if (categoryCoa) {
+    return { id: categoryCoa.id, code: categoryCoa.code, name: categoryCoa.name }
+  }
+
+  // Tier 3: fallback ke INVENTORY_ACCOUNT (key umum)
   const genericSysAcc = await tx.systemAccount.findFirst({
     where: {
       key: 'INVENTORY_ACCOUNT',
@@ -189,20 +186,22 @@ export async function resolveInventoryAccount(
     return { id: genericSysAcc.coa.id, code: genericSysAcc.coa.code, name: genericSysAcc.coa.name }
   }
 
-  // Tier 3: fallback langsung ke kode COA
-  const coa = await tx.chartOfAccount.findFirst({
+  // Tier 4: fallback ke COA Persediaan 1-13xx mana pun yang tersedia
+  const fallbackCoa = await tx.chartOfAccount.findFirst({
     where: {
-      code: coaCode,
+      code: { startsWith: '1-13' },
+      accountType: 'DETAIL',
       OR: [{ clinicId }, { clinicId: null }],
     },
+    orderBy: [{ clinicId: 'desc' }, { code: 'asc' }],
   })
-  if (!coa) {
+  if (!fallbackCoa) {
     throw new Error(
       `Akun Persediaan tidak ditemukan: key="${specificKey}", fallback="${coaCode}". ` +
       `Pastikan COA ${coaCode} tersedia atau petakan INVENTORY_ACCOUNT di System Accounts.`
     )
   }
-  return { id: coa.id, code: coa.code, name: coa.name }
+  return { id: fallbackCoa.id, code: fallbackCoa.code, name: fallbackCoa.name }
 }
 
 // ─── Core Sync Function ───────────────────────────────────────────────────────
@@ -238,8 +237,12 @@ export async function syncInventoryToLedger(
           select: {
             productName: true,
             purchasePrice: true,
+            branchPrices: {
+              select: { branchId: true, purchasePrice: true },
+            },
             masterProduct: {
               select: {
+                purchasePrice: true,
                 productCategory: {
                   select: { categoryName: true }
                 }
@@ -255,6 +258,19 @@ export async function syncInventoryToLedger(
 
     if (!mutation) {
       throw new Error(`InventoryMutation tidak ditemukan: ${mutationId}`)
+    }
+
+    // Mutasi ASSEMBLY sudah memiliki jurnal khusus ASSEMBLY-... dari compoundAssembly.controller
+    if (mutation.referenceType === 'ASSEMBLY') {
+      return {
+        journalEntryId: '',
+        referenceNo: `INV-MUT-${mutationId}`,
+        description: 'Mutasi ASSEMBLY sudah memiliki jurnal khusus ASSEMBLY',
+        totalDebit: 0,
+        totalCredit: 0,
+        skipped: true,
+        skipReason: 'Dilewati karena mutasi ASSEMBLY sudah dijurnal pada proses produksi racikan',
+      }
     }
 
     // ── 2. Idempotency Check ───────────────────────────────────────────────
@@ -276,14 +292,10 @@ export async function syncInventoryToLedger(
       }
     }
 
-    // Prioritas harga: mutation.unitCost → batch.purchasePrice → product.purchasePrice → 0
-    const unitCost =
-      mutation.unitCost ||
-      mutation.batch?.purchasePrice ||
-      mutation.product?.purchasePrice ||
-      0
+    // Prioritas harga terpadu (5-tier): mutation.unitCost → batch → branchPrice → product → masterProduct
+    const unitCost = resolveStockUnitCost(mutation)
 
-    const totalValue = Math.abs(mutation.quantity) * unitCost
+    const totalValue = roundCurrency(Math.abs(mutation.quantity) * unitCost)
 
     if (totalValue <= 0) {
       return {
@@ -309,7 +321,7 @@ export async function syncInventoryToLedger(
     let creditCoaId: string
     let description: string
 
-    const mutType = mutation.type as MutationType
+    const mutType = (mutation.referenceType === 'INTER_BRANCH_TRANSFER' ? 'TRANSFER' : mutation.type) as MutationType
     const productName = mutation.product?.productName ?? 'Produk'
     const batchInfo = mutation.batch?.batchNumber ? ` [Batch: ${mutation.batch.batchNumber}]` : ''
 
@@ -350,12 +362,11 @@ export async function syncInventoryToLedger(
         break
       }
 
-      // ── Transfer Antar Cabang (Stok Keluar dari cabang ini) ───────────
+      // ── Transfer Antar Cabang ─────────────────────────────────────────
       case 'TRANSFER': {
-        // Untuk transfer, kita catat pengurangan di cabang asal.
-        // Cabang tujuan akan dicatat saat mutation IN diterima.
         const equityAccount = await resolveAccount(tx, 'RETAINED_EARNINGS', '3-2001', clinicId)
-        if (mutation.quantity < 0) {
+        const isTransferOut = mutation.type === 'OUT' || mutation.quantity < 0
+        if (isTransferOut) {
           // Transfer keluar: Kredit Persediaan, Debit akun sementara (Ekuitas sebagai clearing)
           debitCoaId = equityAccount.id      // Debit: Clearing (Ekuitas)
           creditCoaId = inventoryAccount.id  // Kredit: Persediaan
@@ -430,6 +441,8 @@ export async function syncInventoryToLedger(
     console.log(
       `[InventoryLedger] Jurnal dibuat: ${journal.id} | ${description} | Nilai: ${totalValue.toLocaleString('id-ID')}`
     )
+
+    CacheService.delByPrefix('inv_sync_guard:')
 
     return {
       journalEntryId: journal.id,
@@ -572,7 +585,7 @@ export async function syncOpeningBalances(
 ): Promise<{ journalsCreated: number; totalValue: number }> {
   const journalDate = toWIBDate(goLiveDate)
 
-  // Ambil semua stok aktif dengan harga beli dari batch
+  // Ambil semua stok aktif dengan harga beli terpadu (5-tier fallback)
   const stocks = await prisma.inventoryStock.findMany({
     where: { branchId: clinicId, onHandQty: { gt: 0 } },
     include: {
@@ -581,8 +594,13 @@ export async function syncOpeningBalances(
           id: true,
           productName: true,
           purchasePrice: true,
+          branchPrices: {
+            where: { branchId: clinicId },
+            select: { branchId: true, purchasePrice: true },
+          },
           masterProduct: {
             select: {
+              purchasePrice: true,
               productCategory: {
                 select: { categoryName: true }
               }
@@ -611,14 +629,14 @@ export async function syncOpeningBalances(
   >()
 
   for (const stock of stocks) {
-    const unitCost = stock.batch?.purchasePrice ?? stock.product?.purchasePrice ?? 0
-    const value = stock.onHandQty * unitCost
+    const unitCost = resolveStockUnitCost(stock)
+    const value = roundCurrency(stock.onHandQty * unitCost)
 
     if (value <= 0) continue
 
     const existing = productMap.get(stock.productId)
     if (existing) {
-      existing.totalValue += value
+      existing.totalValue = roundCurrency(existing.totalValue + value)
     } else {
       productMap.set(stock.productId, {
         productId: stock.productId,
@@ -686,4 +704,279 @@ export async function syncOpeningBalances(
   )
 
   return { journalsCreated, totalValue }
+}
+
+/**
+ * syncClinicInventoryValuationToGL
+ * ────────────────────────────────
+ * Menyelaraskan saldo Buku Besar (GL) akun Persediaan (1-1301/1-1302/1-1303)
+ * agar 100% sama persis dengan Nilai Aset Fisik Gudang (`sum(onHandQty * unitCost)`)
+ * per kategori COA di klinik tersebut.
+ *
+ * Mengatasi selisih valuasi akibat perubahan harga beli pada stok berjalan
+ * (misal saat Stock Opname merubah harga beli batch lama, atau histori mutasi sebelum harga diisi).
+ */
+export async function syncClinicInventoryValuationToGL(
+  clinicId: string,
+  options: {
+    tx?: Prisma.TransactionClient
+    reason?: string
+  } = {}
+): Promise<{
+  adjustedCoas: number
+  totalAdjustedAmount: number
+  physicalValue: number
+  glBalanceAfter: number
+}> {
+  const runner = async (tx: Prisma.TransactionClient) => {
+    // 1. Kumpulkan semua akun COA Persediaan milik klinik ini (1-13xx + SystemAccount INVENTORY_*)
+    const sysAccounts = await tx.systemAccount.findMany({
+      where: {
+        key: { in: ['INVENTORY_ACCOUNT', 'INVENTORY_MEDICINE', 'INVENTORY_ALKES', 'INVENTORY_SKINCARE'] },
+        OR: [{ clinicId }, { clinicId: null }],
+      },
+      include: { coa: true },
+      orderBy: { clinicId: 'desc' },
+    })
+
+    const categoryCoas = await tx.chartOfAccount.findMany({
+      where: {
+        accountType: 'DETAIL',
+        category: 'ASSET',
+        code: { startsWith: '1-13' },
+        OR: [{ clinicId }, { clinicId: null }],
+      },
+      orderBy: [{ clinicId: 'desc' }, { code: 'asc' }],
+    })
+
+    const coaMap = new Map<string, { id: string; code: string; name: string; openingBalance: number }>()
+    for (const sa of sysAccounts) {
+      if (sa.coa && sa.coa.category === 'ASSET' && sa.coa.accountType === 'DETAIL') {
+        coaMap.set(sa.coa.id, {
+          id: sa.coa.id,
+          code: sa.coa.code,
+          name: sa.coa.name,
+          openingBalance: sa.coa.clinicId === clinicId || sa.coa.clinicId === null ? (sa.coa.openingBalance || 0) : 0,
+        })
+      }
+    }
+    for (const c of categoryCoas) {
+      coaMap.set(c.id, {
+        id: c.id,
+        code: c.code,
+        name: c.name,
+        openingBalance: c.clinicId === clinicId || c.clinicId === null ? (c.openingBalance || 0) : 0,
+      })
+    }
+
+    // 2. Hitung Nilai Fisik Persediaan per akun COA Persediaan
+    const stocks = await tx.inventoryStock.findMany({
+      where: { branchId: clinicId, onHandQty: { gt: 0 } },
+      include: {
+        batch: { select: { purchasePrice: true } },
+        product: {
+          select: {
+            id: true,
+            purchasePrice: true,
+            branchPrices: {
+              where: { branchId: clinicId },
+              select: { branchId: true, purchasePrice: true },
+            },
+            masterProduct: {
+              select: {
+                purchasePrice: true,
+                productCategory: { select: { categoryName: true } },
+              },
+            },
+          },
+        },
+      },
+    })
+
+    const physicalByCoaId = new Map<string, number>()
+    let totalPhysicalValue = 0
+
+    for (const s of stocks) {
+      const unitCost = resolveStockUnitCost(s)
+      const rowVal = roundCurrency(s.onHandQty * unitCost)
+      if (rowVal <= 0) continue
+
+      const invCoa = await resolveInventoryAccount(tx, s.productId, clinicId)
+      if (!coaMap.has(invCoa.id)) {
+        coaMap.set(invCoa.id, { id: invCoa.id, code: invCoa.code, name: invCoa.name, openingBalance: 0 })
+      }
+      physicalByCoaId.set(invCoa.id, roundCurrency((physicalByCoaId.get(invCoa.id) || 0) + rowVal))
+      totalPhysicalValue = roundCurrency(totalPhysicalValue + rowVal)
+    }
+
+    // 3. Hitung Saldo GL saat ini untuk setiap COA Persediaan
+    const allCoaIds = Array.from(coaMap.keys())
+    if (allCoaIds.length === 0) {
+      return { adjustedCoas: 0, totalAdjustedAmount: 0, physicalValue: totalPhysicalValue, glBalanceAfter: 0 }
+    }
+
+    const glAggregates = await tx.journalDetail.groupBy({
+      by: ['coaId'],
+      where: {
+        coaId: { in: allCoaIds },
+        journalEntry: { clinicId },
+      },
+      _sum: { debit: true, credit: true },
+    })
+
+    const glMap = new Map(glAggregates.map((g) => [g.coaId, g._sum]))
+
+    const equityAccount = await resolveAccount(tx, 'RETAINED_EARNINGS', '3-2001', clinicId)
+    const cogsAccount = await resolveAccount(tx, 'COGS', '5-1101', clinicId)
+    const journalDate = toWIBDate(new Date())
+
+    let adjustedCoas = 0
+    let totalAdjustedAmount = 0
+    let glBalanceAfter = 0
+
+    for (const [coaId, coaInfo] of coaMap.entries()) {
+      const sums = glMap.get(coaId) || { debit: 0, credit: 0 }
+      const glBalance = roundCurrency(coaInfo.openingBalance + ((sums.debit || 0) - (sums.credit || 0)))
+      const targetPhysical = roundCurrency(physicalByCoaId.get(coaId) || 0)
+      const diff = roundCurrency(targetPhysical - glBalance)
+
+      if (Math.abs(diff) >= 1) {
+        const absDiff = roundCurrency(Math.abs(diff))
+        const isPositive = diff > 0
+        const debitCoaId = isPositive ? coaId : cogsAccount.id
+        const creditCoaId = isPositive ? equityAccount.id : coaId
+        const desc =
+          options.reason ||
+          `Penyelarasan Valuasi Persediaan (${coaInfo.code} - ${coaInfo.name}) dengan Nilai Fisik Gudang`
+
+        await tx.journalEntry.create({
+          data: {
+            clinicId,
+            date: journalDate,
+            description: desc,
+            referenceNo: `ADJ-VAL-${Date.now()}-${coaInfo.code}`,
+            entryType: 'SYSTEM',
+            details: {
+              create: [
+                {
+                  coaId: debitCoaId,
+                  debit: absDiff,
+                  credit: 0,
+                  description: `${desc} — Debet`,
+                },
+                {
+                  coaId: creditCoaId,
+                  debit: 0,
+                  credit: absDiff,
+                  description: `${desc} — Kredit`,
+                },
+              ],
+            },
+          },
+        })
+
+        adjustedCoas++
+        totalAdjustedAmount = roundCurrency(totalAdjustedAmount + absDiff)
+        glBalanceAfter = roundCurrency(glBalanceAfter + targetPhysical)
+      } else {
+        glBalanceAfter = roundCurrency(glBalanceAfter + glBalance)
+      }
+    }
+
+    return {
+      adjustedCoas,
+      totalAdjustedAmount,
+      physicalValue: totalPhysicalValue,
+      glBalanceAfter,
+    }
+  }
+
+  if (options.tx) {
+    return runner(options.tx)
+  }
+  return prisma.$transaction(runner)
+}
+
+/**
+ * ensureClinicInventorySynced
+ * ───────────────────────────
+ * Memastikan data stok fisik (`InventoryStock`), batch (`InventoryBatch`),
+ * kuantitas produk (`Product.quantity`), dan saldo Buku Besar Persediaan (`1-1301/1302/1303`)
+ * selalu 100% sinkron dan memiliki nilai valuasi yang sama persis di Modul Stok maupun Laporan Keuangan.
+ */
+export async function ensureClinicInventorySynced(clinicId?: string, force = false): Promise<void> {
+  try {
+    const targetClinics = clinicId
+      ? [{ id: clinicId }]
+      : await prisma.clinic.findMany({ select: { id: true } })
+
+    for (const clinic of targetClinics) {
+      const cId = clinic.id
+      const guardKey = `inv_sync_guard:${cId}`
+      if (!force && CacheService.get<boolean>(guardKey)) {
+        continue
+      }
+
+      await prisma.$transaction(
+        async (tx) => {
+          const stocks = await tx.inventoryStock.findMany({
+            where: { branchId: cId },
+            include: {
+              batch: true,
+              product: {
+                include: {
+                  branchPrices: { where: { branchId: cId } },
+                  masterProduct: true,
+                },
+              },
+            },
+          })
+
+          const productIds = new Set<string>()
+          for (const s of stocks) {
+            productIds.add(s.productId)
+            const cost = resolveStockUnitCost(s)
+            const sell = resolveStockSellingPrice(s)
+
+            if ((s.unitCost === 0 && cost > 0) || (s.sellingPrice === 0 && sell > 0)) {
+              await tx.inventoryStock.update({
+                where: { id: s.id },
+                data: {
+                  unitCost: s.unitCost > 0 ? s.unitCost : cost,
+                  sellingPrice: s.sellingPrice > 0 ? s.sellingPrice : sell,
+                },
+              })
+            }
+
+            if (
+              s.batch &&
+              (s.batch.currentQty !== s.onHandQty || (s.batch.purchasePrice === 0 && cost > 0))
+            ) {
+              await tx.inventoryBatch.update({
+                where: { id: s.batch.id },
+                data: {
+                  currentQty: s.onHandQty,
+                  ...(s.batch.purchasePrice === 0 && cost > 0 ? { purchasePrice: cost } : {}),
+                },
+              })
+            }
+          }
+
+          if (productIds.size > 0) {
+            await InventoryService.syncMultipleProductsQuantity(tx, Array.from(productIds), cId)
+          }
+
+          await syncClinicInventoryValuationToGL(cId, {
+            tx,
+            reason: 'Sinkronisasi Otomatis Valuasi Persediaan Modul Stok & Laporan Keuangan',
+          })
+        },
+        { timeout: 60000 }
+      )
+
+      CacheService.set(guardKey, true, 30)
+    }
+  } catch (err) {
+    console.error('[ensureClinicInventorySynced] Warning:', (err as Error).message)
+  }
 }

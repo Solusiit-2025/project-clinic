@@ -2,6 +2,7 @@ import { Request, Response } from 'express'
 import { AuthService } from '../services/auth.service'
 import bcrypt from 'bcrypt'
 import { prisma } from '../lib/prisma'
+import { CacheService } from '../lib/cache'
 import path from 'path'
 import sharp from 'sharp'
 import { promises as fs } from 'fs'
@@ -161,6 +162,9 @@ export class AuthController {
           doctor: true
         }
       })
+
+      // Invalidate auth cache for this user
+      CacheService.invalidateUser(userId)
 
       // Fetch permissions for the user's role
       const permissions = await prisma.rolePermission.findMany({

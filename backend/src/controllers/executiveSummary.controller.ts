@@ -1,28 +1,45 @@
 import { Request, Response } from 'express'
 import { prisma } from '../lib/prisma'
-import { startOfMonth, endOfMonth, startOfYear, subMonths, subYears } from 'date-fns'
+import { calculateClinicInventoryValuation } from '../utils/inventoryValuation'
+import { ensureClinicInventorySynced } from '../services/inventoryLedger.service'
+import { roundCurrency } from '../utils/currency'
+import { getJakartaDate, getJakartaDateString, getJakartaMonthRange } from '../utils/date'
 
 export const getExecutiveSummary = async (req: Request, res: Response) => {
   try {
     const clinicId = (req as any).clinicId
     const isAdminView = (req as any).isAdminView
-    const { getJakartaDateString } = require('../utils/date')
+    await ensureClinicInventorySynced(isAdminView ? undefined : clinicId)
     const jakartaTodayStr = getJakartaDateString()
 
-    const actualToday = new Date(`${jakartaTodayStr}T00:00:00+07:00`)
-    const actualTodayEnd = new Date(`${jakartaTodayStr}T23:59:59+07:00`)
+    const actualToday = new Date(`${jakartaTodayStr}T00:00:00.000+07:00`)
+    const actualTodayEnd = new Date(`${jakartaTodayStr}T23:59:59.999+07:00`)
+
+    // Helper: ambil (year, month0) dalam zona waktu WIB (+07:00)
+    const getWIBYearMonth = (d: Date) => {
+      const jkt = getJakartaDate(d)
+      return { year: jkt.getUTCFullYear(), month0: jkt.getUTCMonth() }
+    }
+
+    const shiftWIBMonth = (year: number, month0: number, deltaMonths: number) => {
+      const d = new Date(Date.UTC(year, month0 + deltaMonths, 1))
+      return { year: d.getUTCFullYear(), month0: d.getUTCMonth() }
+    }
 
     const getMonthRange = (queryMonth: any, defaultDate: Date) => {
-      let ref = defaultDate
       if (queryMonth && typeof queryMonth === 'string' && /^\d{4}-\d{2}$/.test(queryMonth)) {
-        ref = new Date(`${queryMonth}-01T00:00:00+07:00`)
+        const [y, m] = queryMonth.split('-').map(Number)
+        const { start, end } = getJakartaMonthRange(y, m - 1)
+        return { start, end, ref: start }
       }
-      return { start: startOfMonth(ref), end: endOfMonth(ref), ref }
+      const { year, month0 } = getWIBYearMonth(defaultDate)
+      const { start, end } = getJakartaMonthRange(year, month0)
+      return { start, end, ref: start }
     }
 
     let referenceDate = actualToday
     if (req.query.month && typeof req.query.month === 'string' && /^\d{4}-\d{2}$/.test(req.query.month)) {
-      referenceDate = new Date(`${req.query.month}-01T00:00:00+07:00`)
+      referenceDate = new Date(`${req.query.month}-01T00:00:00.000+07:00`)
     }
 
     const { start: doctorStart, end: doctorEnd } = getMonthRange(req.query.doctorMonth, referenceDate)
@@ -35,14 +52,14 @@ export const getExecutiveSummary = async (req: Request, res: Response) => {
     const clinicFilter = isAdminView ? {} : (clinicId ? { clinicId } : {})
     const branchFilter = isAdminView ? {} : (clinicId ? { branchId: clinicId } : {})
 
-    // ── Period Helpers ───────────────────────────────────────────────────
-    const thisMonthStart = startOfMonth(referenceDate)
-    const thisMonthEnd = endOfMonth(referenceDate)
-    const lastMonthStart = startOfMonth(subMonths(referenceDate, 1))
-    const lastMonthEnd = endOfMonth(subMonths(referenceDate, 1))
-    const thisYearStart = startOfYear(referenceDate)
-    const lastYearStart = startOfYear(subYears(referenceDate, 1))
-    const lastYearEnd = endOfMonth(new Date(referenceDate.getFullYear() - 1, referenceDate.getMonth(), referenceDate.getDate()))
+    // ── Period Helpers (WIB-safe) ────────────────────────────────────────
+    const refYM = getWIBYearMonth(referenceDate)
+    const { start: thisMonthStart, end: thisMonthEnd } = getJakartaMonthRange(refYM.year, refYM.month0)
+    const lastYM = shiftWIBMonth(refYM.year, refYM.month0, -1)
+    const { start: lastMonthStart, end: lastMonthEnd } = getJakartaMonthRange(lastYM.year, lastYM.month0)
+    const thisYearStart = new Date(`${refYM.year}-01-01T00:00:00.000+07:00`)
+    const lastYearStart = new Date(`${refYM.year - 1}-01-01T00:00:00.000+07:00`)
+    const { end: lastYearEnd } = getJakartaMonthRange(refYM.year - 1, refYM.month0)
 
     // ─────────────────────────────────────────────────────────────────────
     // 1. NET PROFIT & PROFITABILITY (Revenue, Expense, Margin)
@@ -51,35 +68,35 @@ export const getExecutiveSummary = async (req: Request, res: Response) => {
       await Promise.all([
         prisma.journalDetail.aggregate({
           _sum: { credit: true, debit: true },
-          where: { coa: { category: 'REVENUE' }, journalEntry: { date: { gte: thisMonthStart, lte: thisMonthEnd }, ...clinicFilter } },
+          where: { coa: { category: 'REVENUE' }, journalEntry: { date: { gte: thisMonthStart, lte: thisMonthEnd }, entryType: { not: 'CLOSING' }, ...clinicFilter } },
         }),
         prisma.journalDetail.aggregate({
           _sum: { debit: true, credit: true },
-          where: { coa: { category: 'EXPENSE' }, journalEntry: { date: { gte: thisMonthStart, lte: thisMonthEnd }, ...clinicFilter } },
+          where: { coa: { category: 'EXPENSE' }, journalEntry: { date: { gte: thisMonthStart, lte: thisMonthEnd }, entryType: { not: 'CLOSING' }, ...clinicFilter } },
         }),
         prisma.journalDetail.aggregate({
           _sum: { credit: true, debit: true },
-          where: { coa: { category: 'REVENUE' }, journalEntry: { date: { gte: lastMonthStart, lte: lastMonthEnd }, ...clinicFilter } },
+          where: { coa: { category: 'REVENUE' }, journalEntry: { date: { gte: lastMonthStart, lte: lastMonthEnd }, entryType: { not: 'CLOSING' }, ...clinicFilter } },
         }),
         prisma.journalDetail.aggregate({
           _sum: { debit: true, credit: true },
-          where: { coa: { category: 'EXPENSE' }, journalEntry: { date: { gte: lastMonthStart, lte: lastMonthEnd }, ...clinicFilter } },
+          where: { coa: { category: 'EXPENSE' }, journalEntry: { date: { gte: lastMonthStart, lte: lastMonthEnd }, entryType: { not: 'CLOSING' }, ...clinicFilter } },
         }),
         prisma.journalDetail.aggregate({
           _sum: { credit: true, debit: true },
-          where: { coa: { category: 'REVENUE' }, journalEntry: { date: { gte: thisYearStart, lte: todayEnd }, ...clinicFilter } },
+          where: { coa: { category: 'REVENUE' }, journalEntry: { date: { gte: thisYearStart, lte: todayEnd }, entryType: { not: 'CLOSING' }, ...clinicFilter } },
         }),
         prisma.journalDetail.aggregate({
           _sum: { debit: true, credit: true },
-          where: { coa: { category: 'EXPENSE' }, journalEntry: { date: { gte: thisYearStart, lte: todayEnd }, ...clinicFilter } },
+          where: { coa: { category: 'EXPENSE' }, journalEntry: { date: { gte: thisYearStart, lte: todayEnd }, entryType: { not: 'CLOSING' }, ...clinicFilter } },
         }),
         prisma.journalDetail.aggregate({
           _sum: { credit: true, debit: true },
-          where: { coa: { category: 'REVENUE' }, journalEntry: { date: { gte: lastYearStart, lte: lastYearEnd }, ...clinicFilter } },
+          where: { coa: { category: 'REVENUE' }, journalEntry: { date: { gte: lastYearStart, lte: lastYearEnd }, entryType: { not: 'CLOSING' }, ...clinicFilter } },
         }),
         prisma.journalDetail.aggregate({
           _sum: { debit: true, credit: true },
-          where: { coa: { category: 'EXPENSE' }, journalEntry: { date: { gte: lastYearStart, lte: lastYearEnd }, ...clinicFilter } },
+          where: { coa: { category: 'EXPENSE' }, journalEntry: { date: { gte: lastYearStart, lte: lastYearEnd }, entryType: { not: 'CLOSING' }, ...clinicFilter } },
         }),
       ])
 
@@ -109,23 +126,31 @@ export const getExecutiveSummary = async (req: Request, res: Response) => {
     // ─────────────────────────────────────────────────────────────────────
     // 2. CASH & BANK BALANCES (Real-time)
     // ─────────────────────────────────────────────────────────────────────
-    // Bank model has: bankName, accountNumber, accountHolder, coaId, clinicId
-    // Balance is tracked via COA/JournalEntry (no direct balance field on Bank)
-    // We calculate bank balance from JournalDetails for each bank's COA
     const banks = await prisma.bank.findMany({
       where: isAdminView ? { isActive: true } : (clinicId ? { clinicId, isActive: true } : { isActive: true }),
-      select: { id: true, bankName: true, accountNumber: true, accountHolder: true, coaId: true, clinic: { select: { name: true, code: true } } },
+      select: {
+        id: true,
+        bankName: true,
+        accountNumber: true,
+        accountHolder: true,
+        coaId: true,
+        coa: { select: { openingBalance: true } },
+        clinic: { select: { name: true, code: true } }
+      },
     })
 
-    // Calculate balance for each bank from JournalDetails via COA
+    // Calculate balance for each bank from JournalDetails via COA (filtered by clinic)
     const banksWithBalance = []
     for (const bank of banks) {
       const coaBalance = await prisma.journalDetail.aggregate({
         _sum: { debit: true, credit: true },
-        where: { coaId: bank.coaId },
+        where: {
+          coaId: bank.coaId,
+          journalEntry: { ...clinicFilter }
+        },
       })
-      // For asset accounts (bank), balance = debit - credit
-      const balance = (coaBalance._sum.debit || 0) - (coaBalance._sum.credit || 0)
+      const opening = bank.coa?.openingBalance || 0
+      const balance = opening + (coaBalance._sum.debit || 0) - (coaBalance._sum.credit || 0)
       banksWithBalance.push({ ...bank, balance })
     }
     banksWithBalance.sort((a, b) => b.balance - a.balance)
@@ -275,46 +300,38 @@ export const getExecutiveSummary = async (req: Request, res: Response) => {
     doctorPerf.sort((a, b) => b.revenue - a.revenue)
 
     // ─────────────────────────────────────────────────────────────────────
-    // 5. INVENTORY FINANCIAL VALUE
+    // 5. INVENTORY FINANCIAL VALUE (Terpadu dengan Modul Stok & Rekonsiliasi GL)
     // ─────────────────────────────────────────────────────────────────────
-    const inventoryValue = await prisma.inventoryStock.findMany({
-      where: { ...(clinicId && !isAdminView ? { branchId: clinicId } : {}), onHandQty: { gt: 0 } },
-      include: {
-        product: { select: { productName: true, productCode: true, productType: true, purchasePrice: true } },
-        branch: { select: { name: true, code: true } },
-      },
-      take: 500,
+    const targetBranchId = clinicId && !isAdminView ? String(clinicId) : undefined
+    const valuation = await calculateClinicInventoryValuation(prisma, {
+      branchId: targetBranchId,
     })
 
-    let totalInventoryValue = 0
+    const totalInventoryValue = valuation.totalPhysicalValue
     let deadStockValue = 0
     let deadStockCount = 0
     const categoryBreakdown: Record<string, { qty: number; value: number }> = {}
 
-    inventoryValue.forEach((stock) => {
-      const unitCost = stock.unitCost || 0 // unitCost is on InventoryStock directly
-      const value = stock.onHandQty * unitCost
-      totalInventoryValue += value
-
-      const cat = stock.product.productType || 'Lainnya'
+    for (const row of valuation.stockRows) {
+      const cat = row.categoryName || 'Lainnya'
       if (!categoryBreakdown[cat]) categoryBreakdown[cat] = { qty: 0, value: 0 }
-      categoryBreakdown[cat].qty += stock.onHandQty
-      categoryBreakdown[cat].value += value
+      categoryBreakdown[cat].qty += row.quantity
+      categoryBreakdown[cat].value = roundCurrency(categoryBreakdown[cat].value + row.totalValue)
 
-      if (stock.onHandQty > 100 && value > 500000) {
-        deadStockValue += value
+      if (row.quantity > 100 && row.totalValue > 500000) {
+        deadStockValue = roundCurrency(deadStockValue + row.totalValue)
         deadStockCount++
       }
-    })
+    }
 
     // Top 10 by value
-    const top10Products = inventoryValue
+    const top10Products = [...valuation.stockRows]
       .map((s) => ({
-        name: s.product.productName,
-        code: s.product.productCode,
-        qty: s.onHandQty,
-        value: Math.round(s.onHandQty * (s.unitCost || 0)),
-        branch: s.branch.code,
+        name: s.name,
+        code: s.productCode,
+        qty: s.quantity,
+        value: s.totalValue,
+        branch: s.branchName,
       }))
       .sort((a, b) => b.value - a.value)
       .slice(0, 10)
@@ -331,8 +348,9 @@ export const getExecutiveSummary = async (req: Request, res: Response) => {
     // ─────────────────────────────────────────────────────────────────────
     // 6. KPI BUSINESS METRICS
     // ─────────────────────────────────────────────────────────────────────
-    const kpiLastMonthStart = startOfMonth(subMonths(kpiRef, 1))
-    const kpiLastMonthEnd = endOfMonth(subMonths(kpiRef, 1))
+    const kpiYM = getWIBYearMonth(kpiRef)
+    const kpiLastYM = shiftWIBMonth(kpiYM.year, kpiYM.month0, -1)
+    const { start: kpiLastMonthStart, end: kpiLastMonthEnd } = getJakartaMonthRange(kpiLastYM.year, kpiLastYM.month0)
 
     const [thisMonthPatients, lastMonthPatients, totalPatients, returnPatients, thisMonthAppointments, missedAppointments] =
       await Promise.all([
@@ -377,16 +395,16 @@ export const getExecutiveSummary = async (req: Request, res: Response) => {
     // ─────────────────────────────────────────────────────────────────────
     const monthlyTrend = []
     for (let i = 11; i >= 0; i--) {
-      const mStart = startOfMonth(subMonths(referenceDate, i))
-      const mEnd = endOfMonth(subMonths(referenceDate, i))
+      const mYM = shiftWIBMonth(refYM.year, refYM.month0, -i)
+      const { start: mStart, end: mEnd } = getJakartaMonthRange(mYM.year, mYM.month0)
       const [rAgg, eAgg, pCount] = await Promise.all([
         prisma.journalDetail.aggregate({
           _sum: { credit: true, debit: true },
-          where: { coa: { category: 'REVENUE' }, journalEntry: { date: { gte: mStart, lte: mEnd }, ...clinicFilter } },
+          where: { coa: { category: 'REVENUE' }, journalEntry: { date: { gte: mStart, lte: mEnd }, entryType: { not: 'CLOSING' }, ...clinicFilter } },
         }),
         prisma.journalDetail.aggregate({
           _sum: { debit: true, credit: true },
-          where: { coa: { category: 'EXPENSE' }, journalEntry: { date: { gte: mStart, lte: mEnd }, ...clinicFilter } },
+          where: { coa: { category: 'EXPENSE' }, journalEntry: { date: { gte: mStart, lte: mEnd }, entryType: { not: 'CLOSING' }, ...clinicFilter } },
         }),
         prisma.registration.count({
           where: { registrationDate: { gte: mStart, lte: mEnd }, ...(clinicId && !isAdminView ? { clinicId } : {}) },
@@ -416,11 +434,11 @@ export const getExecutiveSummary = async (req: Request, res: Response) => {
       const [brRev, brExp, brPatients, brStock] = await Promise.all([
         prisma.journalDetail.aggregate({
           _sum: { credit: true, debit: true },
-          where: { coa: { category: 'REVENUE' }, journalEntry: { clinicId: c.id, date: { gte: branchStart, lte: branchEnd } } },
+          where: { coa: { category: 'REVENUE' }, journalEntry: { clinicId: c.id, date: { gte: branchStart, lte: branchEnd }, entryType: { not: 'CLOSING' } } },
         }),
         prisma.journalDetail.aggregate({
           _sum: { debit: true, credit: true },
-          where: { coa: { category: 'EXPENSE' }, journalEntry: { clinicId: c.id, date: { gte: branchStart, lte: branchEnd } } },
+          where: { coa: { category: 'EXPENSE' }, journalEntry: { clinicId: c.id, date: { gte: branchStart, lte: branchEnd }, entryType: { not: 'CLOSING' } } },
         }),
         prisma.registration.count({
           where: { clinicId: c.id, registrationDate: { gte: branchStart, lte: branchEnd } },

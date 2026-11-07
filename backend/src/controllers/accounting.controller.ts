@@ -1,15 +1,10 @@
 import { Request, Response } from 'express'
 import { prisma } from '../lib/prisma'
 import { AccountCategory } from '@prisma/client'
-import { parseLocalDate } from '../utils/date'
-
-/** Konversi ke tanggal WIB (UTC midnight) agar konsisten dengan semua jurnal inventory */
-function toWIBDate(utcDate: Date = new Date()): Date {
-  const WIB_OFFSET_MS = 7 * 60 * 60 * 1000
-  const wibMs = utcDate.getTime() + WIB_OFFSET_MS
-  const wib = new Date(wibMs)
-  return new Date(Date.UTC(wib.getUTCFullYear(), wib.getUTCMonth(), wib.getUTCDate()))
-}
+import { parseLocalDate, toWIBDate, getJakartaDateRef } from '../utils/date'
+import { roundCurrency, isJournalBalanced } from '../utils/currency'
+import { calculateClinicInventoryValuation } from '../utils/inventoryValuation'
+import { ensureClinicInventorySynced } from '../services/inventoryLedger.service'
 
 /**
  * Get Trial Balance (Real-time)
@@ -23,6 +18,7 @@ export const getTrialBalance = async (req: Request, res: Response) => {
     // If admin and no clinicId provided, show consolidated (null targetClinicId)
     // Otherwise, force currentClinicId or provided clinicId
     const targetClinicId = clinicId ? String(clinicId) : (isAdminView ? undefined : currentClinicId)
+    await ensureClinicInventorySynced(targetClinicId)
     
     let targetDate = parseLocalDate(String(date || ''), true)
 
@@ -66,15 +62,15 @@ export const getTrialBalance = async (req: Request, res: Response) => {
       let debitBalance = 0
       let creditBalance = 0
 
-      const net = totalDebit - totalCredit
+      const net = roundCurrency(totalDebit - totalCredit)
       if (acc.category === 'ASSET' || acc.category === 'EXPENSE') {
-        const bal = acc.openingBalance + net
+        const bal = roundCurrency(acc.openingBalance + net)
         if (bal >= 0) debitBalance = bal
-        else creditBalance = Math.abs(bal)
+        else creditBalance = roundCurrency(Math.abs(bal))
       } else {
-        const bal = acc.openingBalance + (totalCredit - totalDebit)
+        const bal = roundCurrency(acc.openingBalance + (totalCredit - totalDebit))
         if (bal >= 0) creditBalance = bal
-        else debitBalance = Math.abs(bal)
+        else debitBalance = roundCurrency(Math.abs(bal))
       }
 
       return {
@@ -141,12 +137,13 @@ export const getProfitLoss = async (req: Request, res: Response) => {
 
     console.log(`[ProfitLoss] Found ${accounts.length} accounts to check.`)
 
-    // 2. Aggregate GL in ONE query using groupBy
+    // 2. Aggregate GL in ONE query using groupBy (kecualikan jurnal CLOSING agar laporan historis tetap muncul)
     const aggregates = await prisma.journalDetail.groupBy({
       by: ['coaId'],
       where: {
         journalEntry: {
           date: { gte: start, lte: end },
+          entryType: { not: 'CLOSING' },
           ...(targetClinicId ? { clinicId: targetClinicId } : {})
         }
       },
@@ -164,9 +161,11 @@ export const getProfitLoss = async (req: Request, res: Response) => {
       // P&L ignores opening balance (periodic basis)
       // REVENUE: normal balance = Credit → positive means revenue
       // EXPENSE: normal balance = Debit  → positive means cost
-      const balance = acc.category === 'REVENUE'
-        ? (totalCredit - totalDebit)
-        : (totalDebit - totalCredit)
+      const balance = roundCurrency(
+        acc.category === 'REVENUE'
+          ? (totalCredit - totalDebit)
+          : (totalDebit - totalCredit)
+      )
 
       return {
         code: acc.code,
@@ -209,21 +208,21 @@ export const getProfitLoss = async (req: Request, res: Response) => {
         // 6-1102 (legacy) gets DEBIT → balance positive for EXPENSE → already positive
         doctorShareItems.push({
           ...item,
-          balance: Math.abs(item.balance)
+          balance: roundCurrency(Math.abs(item.balance))
         })
       } else if (item.category === 'REVENUE' && item.balance > 0) {
         revenueItems.push(item)
-      } else if (item.category === 'EXPENSE' && item.balance > 0) {
+      } else if (item.category === 'EXPENSE' && item.balance !== 0) {
         expenseItems.push(item)
       }
     }
 
     // 6. Calculate totals
-    const totalGrossRevenue = revenueItems.reduce((sum, i) => sum + i.balance, 0)
-    const totalDoctorShare = doctorShareItems.reduce((sum, i) => sum + i.balance, 0)
-    const netClinicRevenue = totalGrossRevenue - totalDoctorShare
-    const totalExpense = expenseItems.reduce((sum, i) => sum + i.balance, 0)
-    const netProfit = netClinicRevenue - totalExpense
+    const totalGrossRevenue = roundCurrency(revenueItems.reduce((sum, i) => sum + i.balance, 0))
+    const totalDoctorShare = roundCurrency(doctorShareItems.reduce((sum, i) => sum + i.balance, 0))
+    const netClinicRevenue = roundCurrency(totalGrossRevenue - totalDoctorShare)
+    const totalExpense = roundCurrency(expenseItems.reduce((sum, i) => sum + i.balance, 0))
+    const netProfit = roundCurrency(netClinicRevenue - totalExpense)
 
     console.log('[ProfitLoss] Summary:', {
       totalGrossRevenue,
@@ -264,6 +263,7 @@ export const getBalanceSheet = async (req: Request, res: Response) => {
     const currentClinicId = (req as any).clinicId
     const isAdminView = (req as any).isAdminView
     const targetClinicId = clinicId ? String(clinicId) : (isAdminView ? undefined : currentClinicId)
+    await ensureClinicInventorySynced(targetClinicId)
     
     let targetDate = parseLocalDate(String(date || ''), true)
 
@@ -341,10 +341,10 @@ export const getBalanceSheet = async (req: Request, res: Response) => {
       
       let balance = 0
       if (acc.category === 'ASSET') {
-        balance = acc.openingBalance + net
+        balance = roundCurrency(acc.openingBalance + net)
       } else {
         // Liability & Equity normal balance is Credit
-        balance = acc.openingBalance + (totalCredit - totalDebit)
+        balance = roundCurrency(acc.openingBalance + (totalCredit - totalDebit))
       }
 
       return { code: acc.code, name: acc.name, category: acc.category, balance }
@@ -354,9 +354,10 @@ export const getBalanceSheet = async (req: Request, res: Response) => {
     const liabilities = balances.filter(b => b.category === 'LIABILITY')
     const equities = balances.filter(b => b.category === 'EQUITY')
 
-    const totalAssets = assets.reduce((sum, i) => sum + i.balance, 0)
-    const totalLiabilities = liabilities.reduce((sum, i) => sum + i.balance, 0)
-    const totalEquityOnly = equities.reduce((sum, i) => sum + i.balance, 0)
+    const totalAssets = roundCurrency(assets.reduce((sum, i) => sum + i.balance, 0))
+    const totalLiabilities = roundCurrency(liabilities.reduce((sum, i) => sum + i.balance, 0))
+    const totalEquityOnly = roundCurrency(equities.reduce((sum, i) => sum + i.balance, 0))
+    const roundedCurrentYearEarnings = roundCurrency(currentYearEarnings)
 
     res.json({
       date: targetDate,
@@ -366,11 +367,11 @@ export const getBalanceSheet = async (req: Request, res: Response) => {
       totalLiabilities,
       equity: [
         ...equities,
-        { code: '3-9999', name: 'Laba Tahun Berjalan', category: 'EQUITY', balance: currentYearEarnings }
+        { code: '3-9999', name: 'Laba Tahun Berjalan', category: 'EQUITY', balance: roundedCurrentYearEarnings }
       ],
-      currentYearEarnings,
-      totalEquity: totalEquityOnly + currentYearEarnings,
-      totalLiabilitiesAndEquity: totalLiabilities + totalEquityOnly + currentYearEarnings
+      currentYearEarnings: roundedCurrentYearEarnings,
+      totalEquity: roundCurrency(totalEquityOnly + roundedCurrentYearEarnings),
+      totalLiabilitiesAndEquity: roundCurrency(totalLiabilities + totalEquityOnly + roundedCurrentYearEarnings)
     })
   } catch (e) {
     res.status(500).json({ message: (e as Error).message })
@@ -426,15 +427,15 @@ export const getGeneralLedger = async (req: Request, res: Response) => {
         description: j.description,
         referenceNo: j.referenceNo,
         entryType: j.entryType,
-        totalDebit: j.details.reduce((s, d) => s + d.debit, 0),
-        totalCredit: j.details.reduce((s, d) => s + d.credit, 0),
+        totalDebit: roundCurrency(j.details.reduce((s, d) => s + d.debit, 0)),
+        totalCredit: roundCurrency(j.details.reduce((s, d) => s + d.credit, 0)),
         details: j.details.map(d => ({
           id: d.id,
           coaCode: d.coa.code,
           coaName: d.coa.name,
           coaCategory: d.coa.category,
-          debit: d.debit,
-          credit: d.credit,
+          debit: roundCurrency(d.debit),
+          credit: roundCurrency(d.credit),
           description: d.description
         }))
       }))
@@ -443,6 +444,7 @@ export const getGeneralLedger = async (req: Request, res: Response) => {
         account: { code: 'ALL', name: 'Semua Akun', category: 'ALL' },
         period: { start, end },
         initialBalance: 0,
+        openingBalance: 0,
         transactions,
         finalBalance: 0,
         meta: {
@@ -473,9 +475,9 @@ export const getGeneralLedger = async (req: Request, res: Response) => {
     const prevCredit = beforeStartAgg._sum.credit || 0
     let openingBalance = account.openingBalance
     if (account.category === 'ASSET' || account.category === 'EXPENSE') {
-      openingBalance += (prevDebit - prevCredit)
+      openingBalance = roundCurrency(openingBalance + (prevDebit - prevCredit))
     } else {
-      openingBalance += (prevCredit - prevDebit)
+      openingBalance = roundCurrency(openingBalance + (prevCredit - prevDebit))
     }
 
     // 2. Saldo Akhir Periode (untuk menghitung running balance mundur dari atas)
@@ -493,9 +495,9 @@ export const getGeneralLedger = async (req: Request, res: Response) => {
     const periodCredit = periodAgg._sum.credit || 0
     let finalBalance = openingBalance
     if (account.category === 'ASSET' || account.category === 'EXPENSE') {
-      finalBalance += (periodDebit - periodCredit)
+      finalBalance = roundCurrency(finalBalance + (periodDebit - periodCredit))
     } else {
-      finalBalance += (periodCredit - periodDebit)
+      finalBalance = roundCurrency(finalBalance + (periodCredit - periodDebit))
     }
 
     // 3. Total transaksi dalam periode (untuk pagination)
@@ -531,9 +533,9 @@ export const getGeneralLedger = async (req: Request, res: Response) => {
 
     let pageStartBalance = finalBalance
     if (account.category === 'ASSET' || account.category === 'EXPENSE') {
-      pageStartBalance -= (newerDebit - newerCredit)
+      pageStartBalance = roundCurrency(pageStartBalance - (newerDebit - newerCredit))
     } else {
-      pageStartBalance -= (newerCredit - newerDebit)
+      pageStartBalance = roundCurrency(pageStartBalance - (newerCredit - newerDebit))
     }
 
     // 5. Ambil transaksi halaman ini (Urutan DESC: Terbaru di atas)
@@ -557,12 +559,12 @@ export const getGeneralLedger = async (req: Request, res: Response) => {
     // 6. Hitung running balance dari atas ke bawah (Mundur)
     let currentBalance = pageStartBalance
     const transactions = details.map(d => {
-      const rowBalance = currentBalance
+      const rowBalance = roundCurrency(currentBalance)
       // Kurangi efek transaksi ini untuk mendapatkan saldo baris berikutnya (yang lebih lama)
       if (account.category === 'ASSET' || account.category === 'EXPENSE') {
-        currentBalance -= (d.debit - d.credit)
+        currentBalance = roundCurrency(currentBalance - (d.debit - d.credit))
       } else {
-        currentBalance -= (d.credit - d.debit)
+        currentBalance = roundCurrency(currentBalance - (d.credit - d.debit))
       }
       return {
         id: d.id,
@@ -570,8 +572,8 @@ export const getGeneralLedger = async (req: Request, res: Response) => {
         description: d.description || d.journalEntry.description,
         referenceNo: d.journalEntry.referenceNo,
         entryType: d.journalEntry.entryType,
-        debit: d.debit,
-        credit: d.credit,
+        debit: roundCurrency(d.debit),
+        credit: roundCurrency(d.credit),
         balance: rowBalance
       }
     })
@@ -580,6 +582,7 @@ export const getGeneralLedger = async (req: Request, res: Response) => {
       account: { code: account.code, name: account.name, category: account.category },
       period: { start, end },
       initialBalance: openingBalance, // Saldo awal periode
+      openingBalance: openingBalance, // Kompatibilitas untuk Print Preview
       finalBalance: finalBalance,     // Saldo akhir periode
       transactions,
       meta: {
@@ -606,12 +609,13 @@ export const createJournalEntry = async (req: Request, res: Response) => {
       return res.status(400).json({ message: 'Jurnal minimal terdiri dari 2 baris (Debet & Kredit)' })
     }
 
-    // Validate balance
-    const totalDebit = details.reduce((sum, d) => sum + (Number(d.debit) || 0), 0)
-    const totalCredit = details.reduce((sum, d) => sum + (Number(d.credit) || 0), 0)
+    // Validate balance with monetary rounding
+    const rawDebit = details.reduce((sum, d) => sum + (Number(d.debit) || 0), 0)
+    const rawCredit = details.reduce((sum, d) => sum + (Number(d.credit) || 0), 0)
+    const balanceCheck = isJournalBalanced(rawDebit, rawCredit)
 
-    if (Math.abs(totalDebit - totalCredit) > 0.01) {
-      return res.status(400).json({ message: `Jurnal tidak seimbang (D: ${totalDebit}, K: ${totalCredit}). Selisih: ${totalDebit - totalCredit}` })
+    if (!balanceCheck.balanced) {
+      return res.status(400).json({ message: `Jurnal tidak seimbang (D: ${balanceCheck.debit}, K: ${balanceCheck.credit}). Selisih: ${balanceCheck.diff}` })
     }
 
     const journal = await prisma.journalEntry.create({
@@ -623,8 +627,8 @@ export const createJournalEntry = async (req: Request, res: Response) => {
         details: {
           create: details.map(d => ({
             coaId: d.coaId,
-            debit: Number(d.debit) || 0,
-            credit: Number(d.credit) || 0,
+            debit: roundCurrency(d.debit),
+            credit: roundCurrency(d.credit),
             description: d.description
           }))
         }
@@ -650,15 +654,16 @@ export const postYearEndClosing = async (req: Request, res: Response) => {
 
         if (!year) return res.status(400).json({ message: 'Tahun (Year) wajib diisi' })
 
-        const start = new Date(`${year}-01-01T00:00:00+07:00`)
-        const end = new Date(`${year}-12-31T23:59:59+07:00`)
+        const start = parseLocalDate(`${year}-01-01`, false)
+        const end = parseLocalDate(`${year}-12-31`, true)
+        const closingClinicId = targetClinicId || currentClinicId
 
         // 1. Check if already closed
         const existingClosing = await prisma.journalEntry.findFirst({
             where: {
                 entryType: 'CLOSING',
                 date: { gte: start, lte: end },
-                ...(targetClinicId ? { clinicId: targetClinicId } : {})
+                ...(closingClinicId ? { clinicId: closingClinicId } : {})
             }
         })
 
@@ -671,20 +676,27 @@ export const postYearEndClosing = async (req: Request, res: Response) => {
             where: {
                 accountType: 'DETAIL',
                 category: { in: ['REVENUE', 'EXPENSE'] },
-                OR: [{ clinicId: targetClinicId }, { clinicId: null }]
+                ...(closingClinicId ? { OR: [{ clinicId: closingClinicId }, { clinicId: null }] } : {})
             }
         })
 
         // 3. Find Retained Earnings account
         const sysAccount = await prisma.systemAccount.findFirst({
-            where: { key: 'RETAINED_EARNINGS', OR: [{ clinicId: targetClinicId }, { clinicId: null }] }
+            where: {
+                key: 'RETAINED_EARNINGS',
+                ...(closingClinicId ? { OR: [{ clinicId: closingClinicId }, { clinicId: null }] } : {})
+            },
+            orderBy: { clinicId: 'desc' }
         })
         
         // Fallback to searching by code if not mapped — gunakan 3-2001 (Laba Ditahan)
         const reCoa = sysAccount
             ? await prisma.chartOfAccount.findUnique({ where: { id: sysAccount.coaId } })
             : await prisma.chartOfAccount.findFirst({
-                where: { code: '3-2001', OR: [{ clinicId: targetClinicId }, { clinicId: null }] },
+                where: {
+                    code: { startsWith: '3-2001' },
+                    ...(closingClinicId ? { OR: [{ clinicId: closingClinicId }, { clinicId: null }] } : {})
+                },
                 orderBy: { clinicId: 'desc' }
               })
 
@@ -694,7 +706,7 @@ export const postYearEndClosing = async (req: Request, res: Response) => {
 
         // 4. Calculate Net Balances for each account
         const result = await prisma.$transaction(async (tx) => {
-            const closingDetails = []
+            const closingDetails: { coaId: string; debit: number; credit: number; description: string }[] = []
             let totalProfitLoss = 0
 
             for (const acc of accounts) {
@@ -703,7 +715,8 @@ export const postYearEndClosing = async (req: Request, res: Response) => {
                         coaId: acc.id,
                         journalEntry: {
                             date: { gte: start, lte: end },
-                            ...(targetClinicId ? { clinicId: targetClinicId } : {})
+                            entryType: { not: 'CLOSING' },
+                            ...(closingClinicId ? { clinicId: closingClinicId } : {})
                         }
                     },
                     _sum: { debit: true, credit: true }
@@ -711,27 +724,27 @@ export const postYearEndClosing = async (req: Request, res: Response) => {
 
                 const debit = aggregates._sum.debit || 0
                 const credit = aggregates._sum.credit || 0
-                const balance = acc.category === 'REVENUE' ? (credit - debit) : (debit - credit)
+                const balance = roundCurrency(acc.category === 'REVENUE' ? (credit - debit) : (debit - credit))
 
                 if (balance !== 0) {
                     if (acc.category === 'REVENUE') {
-                        // Revenue is Credit, so reverse it with DEBIT
+                        // Revenue normal balance is Credit: if balance > 0 reverse with DEBIT; if < 0 (contra-revenue) reverse with CREDIT
                         closingDetails.push({
                             coaId: acc.id,
-                            debit: balance,
-                            credit: 0,
+                            debit: balance > 0 ? balance : 0,
+                            credit: balance < 0 ? Math.abs(balance) : 0,
                             description: `Penutupan Akun ${acc.name} - Tahun ${year}`
                         })
-                        totalProfitLoss += balance
+                        totalProfitLoss = roundCurrency(totalProfitLoss + balance)
                     } else {
-                        // Expense is Debit, so reverse it with CREDIT
+                        // Expense normal balance is Debit: if balance > 0 reverse with CREDIT; if < 0 reverse with DEBIT
                         closingDetails.push({
                             coaId: acc.id,
-                            debit: 0,
-                            credit: balance,
+                            debit: balance < 0 ? Math.abs(balance) : 0,
+                            credit: balance > 0 ? balance : 0,
                             description: `Penutupan Akun ${acc.name} - Tahun ${year}`
                         })
-                        totalProfitLoss -= balance
+                        totalProfitLoss = roundCurrency(totalProfitLoss - balance)
                     }
                 }
             }
@@ -746,27 +759,27 @@ export const postYearEndClosing = async (req: Request, res: Response) => {
                 closingDetails.push({
                     coaId: reCoa.id,
                     debit: 0,
-                    credit: totalProfitLoss,
+                    credit: roundCurrency(totalProfitLoss),
                     description: `Pemindahan Laba Bersih Tahun ${year} ke Laba Ditahan`
                 })
             } else if (totalProfitLoss < 0) {
                 // Net Loss -> Debit Equity
                 closingDetails.push({
                     coaId: reCoa.id,
-                    debit: Math.abs(totalProfitLoss),
+                    debit: roundCurrency(Math.abs(totalProfitLoss)),
                     credit: 0,
                     description: `Pemindahan Rugi Bersih Tahun ${year} ke Laba Ditahan`
                 })
             }
 
-            // 6. Create Closing Journal
+            // 6. Create Closing Journal (pada akhir hari 31 Desember WIB)
             const journal = await tx.journalEntry.create({
                 data: {
-                    date: end,
+                    date: new Date(`${year}-12-31T12:00:00.000+07:00`),
                     description: `Tutup Buku Tahunan - Periode ${year}`,
                     referenceNo: `CLOSE-${year}`,
                     entryType: 'CLOSING',
-                    clinicId: targetClinicId || currentClinicId,
+                    clinicId: closingClinicId,
                     details: {
                         create: closingDetails
                     }
@@ -783,50 +796,51 @@ export const postYearEndClosing = async (req: Request, res: Response) => {
 }
 
 /**
- * Resolve the inventory COA used for reconciliation.
- *  - Prefer mapped SystemAccount INVENTORY_ACCOUNT if configured.
- *  - Then prefer explicit inventory asset codes, including 1-1301-K001 and 1-1304-K001.
- *  - Finally fallback to any 1-13 asset account available for the clinic.
+ * Resolve all inventory COA accounts (Obat 1-1301, Alkes 1-1302, Skincare 1-1303, etc.)
+ * and the primary inventory account for reconciliation.
  */
-async function resolveReconciliationInventoryAccount(targetClinicId: string) {
-  const sysInventory = await prisma.systemAccount.findFirst({
+async function resolveReconciliationInventoryAccounts(targetClinicId: string) {
+  const sysAccounts = await prisma.systemAccount.findMany({
     where: {
-      key: 'INVENTORY_ACCOUNT',
+      key: { in: ['INVENTORY_ACCOUNT', 'INVENTORY_MEDICINE', 'INVENTORY_ALKES', 'INVENTORY_SKINCARE'] },
       OR: [{ clinicId: targetClinicId }, { clinicId: null }]
     },
     include: { coa: true },
     orderBy: { clinicId: 'desc' }
   })
 
-  if (sysInventory?.coa && sysInventory.coa.category === 'ASSET' && sysInventory.coa.accountType === 'DETAIL') {
-    return sysInventory.coa
-  }
-
-  const preferredCodes = ['1-1301-K001', '1-1304-K001']
-  for (const code of preferredCodes) {
-    const coa = await prisma.chartOfAccount.findFirst({
-      where: {
-        code,
-        OR: [{ clinicId: targetClinicId }, { clinicId: null }]
-      },
-      orderBy: { clinicId: 'desc' }
-    })
-    if (coa) return coa
-  }
-
-  const fallbackCoa = await prisma.chartOfAccount.findFirst({
+  const categoryCoas = await prisma.chartOfAccount.findMany({
     where: {
+      accountType: 'DETAIL',
+      category: 'ASSET',
       code: { startsWith: '1-13' },
       OR: [{ clinicId: targetClinicId }, { clinicId: null }]
     },
     orderBy: [{ clinicId: 'desc' }, { code: 'asc' }]
   })
 
-  if (!fallbackCoa) {
-    throw new Error('Akun Persediaan tidak ditemukan untuk klinik ini. Pastikan COA 1-1301-K001 atau 1-1304-K001 tersedia atau Inventory Account telah dipetakan.')
+  const uniqueCoaMap = new Map<string, typeof categoryCoas[0]>()
+  for (const sa of sysAccounts) {
+    if (sa.coa && sa.coa.category === 'ASSET' && sa.coa.accountType === 'DETAIL') {
+      uniqueCoaMap.set(sa.coa.id, sa.coa)
+    }
+  }
+  for (const coa of categoryCoas) {
+    uniqueCoaMap.set(coa.id, coa)
   }
 
-  return fallbackCoa
+  const allInventoryCoas = Array.from(uniqueCoaMap.values())
+  if (allInventoryCoas.length === 0) {
+    throw new Error('Akun Persediaan tidak ditemukan untuk klinik ini. Pastikan COA 1-1301/1-1302/1-1303 tersedia atau Inventory Account telah dipetakan.')
+  }
+
+  // Primary account for display/default adjustment
+  const primaryCoa =
+    allInventoryCoas.find(c => c.code.startsWith('1-1301') && c.clinicId === targetClinicId) ||
+    allInventoryCoas.find(c => c.code.startsWith('1-1301')) ||
+    allInventoryCoas[0]
+
+  return { primaryCoa, allInventoryCoas }
 }
 
 /**
@@ -843,73 +857,61 @@ export const getReconciliationData = async (req: Request, res: Response) => {
       return res.status(400).json({ message: 'Clinic ID wajib disertakan.' })
     }
 
-    // 1. Dapatkan akun Persediaan yang aktif untuk rekonsiliasi
-    const coaPersediaan = await resolveReconciliationInventoryAccount(targetClinicId)
+    await ensureClinicInventorySynced(targetClinicId)
 
-    // 2. Dapatkan akun Penyesuaian/Tuslah (4-1302-K001)
+    // 1. Dapatkan seluruh akun Persediaan yang aktif untuk rekonsiliasi (Obat, Alkes, Skincare)
+    const { primaryCoa: coaPersediaan, allInventoryCoas } = await resolveReconciliationInventoryAccounts(targetClinicId)
+    const inventoryCoaIds = allInventoryCoas.map(c => c.id)
+
+    // 2. Dapatkan akun Penyesuaian/Tuslah (4-1302-K001 / 5-1101 / 3-2001)
     let coaTuslah = await prisma.chartOfAccount.findFirst({
-      where: { code: '4-1302-K001', clinicId: targetClinicId }
+      where: { code: { startsWith: '4-1302' }, OR: [{ clinicId: targetClinicId }, { clinicId: null }] },
+      orderBy: { clinicId: 'desc' }
     })
     if (!coaTuslah) {
       coaTuslah = await prisma.chartOfAccount.findFirst({
-        where: { code: { startsWith: '4-' }, clinicId: targetClinicId }
+        where: { code: { startsWith: '5-1101' }, OR: [{ clinicId: targetClinicId }, { clinicId: null }] },
+        orderBy: { clinicId: 'desc' }
+      })
+    }
+    if (!coaTuslah) {
+      coaTuslah = await prisma.chartOfAccount.findFirst({
+        where: { code: { startsWith: '4-' }, OR: [{ clinicId: targetClinicId }, { clinicId: null }] },
+        orderBy: { clinicId: 'desc' }
       })
     }
 
-    // 3. Hitung Saldo GL Persediaan
+    // 3. Hitung Saldo GL Persediaan (Gabungan seluruh COA Persediaan 1-13xx cabang ini)
     const aggregate = await prisma.journalDetail.aggregate({
       where: {
-        coaId: coaPersediaan.id,
+        coaId: { in: inventoryCoaIds },
         journalEntry: { clinicId: targetClinicId }
       },
       _sum: { debit: true, credit: true }
     })
     const totalDebit = aggregate._sum.debit || 0
     const totalCredit = aggregate._sum.credit || 0
-    const glBalance = coaPersediaan.openingBalance + (totalDebit - totalCredit)
+    const totalOpening = allInventoryCoas
+      .filter(c => c.clinicId === targetClinicId || c.clinicId === null)
+      .reduce((sum, c) => sum + (c.openingBalance || 0), 0)
+    const glBalance = roundCurrency(totalOpening + (totalDebit - totalCredit))
 
-    // 4. Hitung Nilai Fisik Persediaan (Sum onHandQty * unitCost dari seluruh InventoryStock)
-    const stocks = await prisma.inventoryStock.findMany({
-      where: {
-        branchId: targetClinicId
-      },
-      include: {
-        product: {
-          select: {
-            productName: true,
-            sku: true,
-            purchasePrice: true,
-            masterProduct: {
-              select: {
-                masterName: true,
-                sku: true,
-                purchasePrice: true
-              }
-            }
-          }
-        }
-      }
+    // 4. Hitung Nilai Fisik Persediaan menggunakan kalkulasi terpadu (100% identik dengan Modul Stok & Executive Summary)
+    const valuation = await calculateClinicInventoryValuation(prisma, {
+      branchId: targetClinicId,
     })
 
-    let physicalValue = 0
-    const stockDetails = []
-    for (const s of stocks) {
-      const unitCost = s.unitCost ?? s.product?.purchasePrice ?? s.product?.masterProduct?.purchasePrice ?? 0
-      const value = Number(s.onHandQty) * Number(unitCost)
-      physicalValue += value
-      if (Number(s.onHandQty) > 0 || Number(unitCost) > 0) {
-        stockDetails.push({
-          id: s.id,
-          name: s.product.productName || s.product.masterProduct?.masterName || 'Produk Tanpa Nama',
-          sku: s.product.sku || s.product.masterProduct?.sku || '-',
-          quantity: Number(s.onHandQty),
-          purchasePrice: Number(unitCost),
-          totalValue: value
-        })
-      }
-    }
+    const physicalValue = valuation.totalPhysicalValue
+    const stockDetails = valuation.stockRows.map((row) => ({
+      id: row.id,
+      name: row.name,
+      sku: row.sku,
+      quantity: row.quantity,
+      purchasePrice: row.purchasePrice,
+      totalValue: row.totalValue,
+    }))
 
-    const discrepancy = glBalance - physicalValue
+    const discrepancy = roundCurrency(glBalance - physicalValue)
 
     // 5. Ambil Jurnal Penyesuaian Terakhir (History)
     const recentAdjustments = await prisma.journalEntry.findMany({
@@ -935,7 +937,7 @@ export const getReconciliationData = async (req: Request, res: Response) => {
       inventoryAccount: {
         id: coaPersediaan.id,
         code: coaPersediaan.code,
-        name: coaPersediaan.name
+        name: allInventoryCoas.length > 1 ? `${coaPersediaan.name} (+${allInventoryCoas.length - 1} akun persediaan)` : coaPersediaan.name
       },
       adjustmentAccount: coaTuslah ? {
         id: coaTuslah.id,
@@ -948,12 +950,12 @@ export const getReconciliationData = async (req: Request, res: Response) => {
         date: j.date,
         referenceNo: j.referenceNo,
         description: j.description,
-        totalAmount: j.details.reduce((sum, d) => sum + d.debit, 0),
+        totalAmount: roundCurrency(j.details.reduce((sum, d) => sum + d.debit, 0)),
         details: j.details.map(d => ({
           coaCode: d.coa.code,
           coaName: d.coa.name,
-          debit: d.debit,
-          credit: d.credit,
+          debit: roundCurrency(d.debit),
+          credit: roundCurrency(d.credit),
           description: d.description
         }))
       }))
@@ -977,7 +979,7 @@ export const postReconciliation = async (req: Request, res: Response) => {
       return res.status(400).json({ message: 'Clinic ID wajib disertakan.' })
     }
 
-    const valueAmount = Number(amount)
+    const valueAmount = roundCurrency(Number(amount))
     if (!valueAmount || valueAmount <= 0) {
       return res.status(400).json({ message: 'Jumlah nominal rekonsiliasi harus lebih besar dari 0.' })
     }
@@ -986,11 +988,12 @@ export const postReconciliation = async (req: Request, res: Response) => {
       return res.status(400).json({ message: 'Akun Debet & Kredit harus ditentukan.' })
     }
 
-    // Generate referenceNo
+    // Generate dynamic referenceNo based on current WIB YYYYMM
     const count = await prisma.journalEntry.count({
       where: { clinicId: targetClinicId, referenceNo: { startsWith: 'ADJ-' } }
     })
-    const referenceNo = `ADJ-202605-${String(count + 1).padStart(4, '0')}`
+    const yyyymm = getJakartaDateRef().slice(0, 6)
+    const referenceNo = `ADJ-${yyyymm}-${String(count + 1).padStart(4, '0')}`
 
     const journal = await prisma.journalEntry.create({
       data: {

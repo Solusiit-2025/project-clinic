@@ -146,13 +146,30 @@ export const receiveGoods = async (req: Request, res: Response) => {
         });
 
         // 1.5 Check if batch already exists using the pre-fetched cache
-        const isDuplicate = existingBatches.some(b => 
+        const existingBatch = existingBatches.find(b => 
           b.productId === originalItem.productId && 
           b.batchNumber === receiveItem.batchNumber
         );
 
-        if (isDuplicate) {
+        if (existingBatch) {
           duplicateBatchProductNames.push(originalItem.product.productName);
+        }
+
+        // Hitung Weighted Average Cost jika batch yang sama sudah memiliki sisa stok dengan harga berbeda
+        let effectiveBatchCost = originalItem.unitPrice;
+        if (existingBatch) {
+          const existingStockRow = await tx.inventoryStock.findFirst({
+            where: {
+              branchId: procurement.branchId,
+              productId: originalItem.productId,
+              batchId: existingBatch.id,
+            },
+          });
+          const oldQty = existingStockRow?.onHandQty || 0;
+          const oldCost = existingStockRow?.unitCost || existingBatch.purchasePrice || originalItem.unitPrice;
+          if (oldQty > 0 && oldCost > 0 && oldCost !== originalItem.unitPrice) {
+            effectiveBatchCost = ((oldQty * oldCost) + (receiveItem.receivedQty * originalItem.unitPrice)) / (oldQty + receiveItem.receivedQty);
+          }
         }
 
         // 2. Create/Update Inventory Batch
@@ -166,7 +183,7 @@ export const receiveGoods = async (req: Request, res: Response) => {
           },
           update: {
             currentQty: { increment: receiveItem.receivedQty },
-            purchasePrice: originalItem.unitPrice, // Update harga beli terbaru
+            purchasePrice: effectiveBatchCost,
           },
           create: {
             branchId: procurement.branchId,
@@ -196,7 +213,7 @@ export const receiveGoods = async (req: Request, res: Response) => {
           },
           update: { 
             onHandQty: { increment: receiveItem.receivedQty },
-            unitCost: originalItem.unitPrice,
+            unitCost: effectiveBatchCost,
             sellingPrice: originalItem.product.sellingPrice || 0
           },
           create: {

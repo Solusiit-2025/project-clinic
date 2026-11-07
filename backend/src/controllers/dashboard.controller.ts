@@ -140,10 +140,10 @@ export const getDashboardStats = async (req: Request, res: Response) => {
         },
         take: 100,
       }),
-      // Batches expiring within 60 days
+      // Batches expiring within 60 days OR already expired (currentQty > 0)
       prisma.inventoryBatch.findMany({
         where: {
-          expiryDate: { lte: sixtyDaysFromNow, gte: today },
+          expiryDate: { lte: sixtyDaysFromNow },
           currentQty: { gt: 0 },
           ...(clinicId ? { branchId: clinicId } : {}),
         },

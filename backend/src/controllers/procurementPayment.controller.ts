@@ -320,12 +320,18 @@ export const receiveCash = async (req: Request, res: Response) => {
               batchId: batch.id,
             },
           },
-          update: { onHandQty: { increment: receiveItem.receivedQty } },
+          update: {
+            onHandQty: { increment: receiveItem.receivedQty },
+            unitCost: originalItem.unitPrice,
+            sellingPrice: originalItem.product?.sellingPrice || 0,
+          },
           create: {
             branchId: clinicId,
             productId: originalItem.productId,
             batchId: batch.id,
             onHandQty: receiveItem.receivedQty,
+            unitCost: originalItem.unitPrice,
+            sellingPrice: originalItem.product?.sellingPrice || 0,
           },
         })
 
@@ -337,6 +343,8 @@ export const receiveCash = async (req: Request, res: Response) => {
             batchId: batch.id,
             type: 'IN',
             quantity: receiveItem.receivedQty,
+            unitCost: originalItem.unitPrice,
+            sellingPrice: originalItem.product?.sellingPrice || 0,
             referenceType: 'PROCUREMENT_CASH',
             referenceId: id,
             notes: `Cash purchase via ${grnNo || procurement.procurementNo}`,
@@ -344,10 +352,9 @@ export const receiveCash = async (req: Request, res: Response) => {
           },
         })
 
-        // GL Sync untuk mutasi IN — tapi kita OVERRIDE jurnal-nya
-        // Karena cash purchase: Debit Persediaan / Kredit Kas (bukan Hutang)
-        // Kita tandai mutation sudah di-handle manual di bawah
-        ;(mutation as any)._cashPurchase = true
+        // Sync mutasi ke GL per kategori produk (Debit 1-1301/1302/1303, Kredit 2-1101)
+        // dengan referenceNo INV-MUT-{id} agar idempotent terhadap syncAllInventoryToLedger
+        await syncInventoryToLedger(mutation.id, { tx, idempotent: true })
 
         modifiedProductIds.push(originalItem.productId)
         totalValue += receiveItem.receivedQty * originalItem.unitPrice
@@ -357,28 +364,27 @@ export const receiveCash = async (req: Request, res: Response) => {
       const uniqueIds = [...new Set(modifiedProductIds)]
       await InventoryService.syncMultipleProductsQuantity(tx, uniqueIds, clinicId)
 
-      // Buat jurnal GL cash purchase langsung
-      // Debit Persediaan / Kredit Kas — tanpa lewat Hutang Dagang
+      // Buat jurnal pelunasan tunai langsung (Debit 2-1101 Hutang Dagang / Kredit Kas/Bank)
+      // sehingga saldo Hutang Dagang langsung nol dan akun Persediaan per kategori akurat
       const count = await tx.procurementPayment.count()
       const paymentNo = `PPAY-${Date.now()}-${(count + 1).toString().padStart(3, '0')}`
 
-      // Resolve inventory COA (pakai INVENTORY_ACCOUNT sebagai default)
-      const inventoryCoa = await resolveCoa('INVENTORY_ACCOUNT', '1-1301', clinicId)
+      const apCoa = await resolveCoa('ACCOUNTS_PAYABLE', '2-1101', clinicId)
 
       const journal = await tx.journalEntry.create({
         data: {
           date: toWIBDate(),
-          description: `Pembelian Tunai - ${procurement.procurementNo}`,
+          description: `Pelunasan Pembelian Tunai - ${procurement.procurementNo}`,
           referenceNo: paymentNo,
           entryType: 'SYSTEM',
           clinicId,
           details: {
             create: [
               {
-                coaId: inventoryCoa.id,
+                coaId: apCoa.id,
                 debit: totalValue,
                 credit: 0,
-                description: `Persediaan Masuk (Cash) - ${procurement.procurementNo}`,
+                description: `Pelunasan Langsung (Cash Purchase) - ${procurement.procurementNo}`,
               },
               {
                 coaId: cashBankCoa.id,

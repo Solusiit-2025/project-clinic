@@ -89,11 +89,24 @@ export default function PembelianKaryawanPage() {
 
   const fetchStocks = async () => {
     try {
-      const res = await api.get('/inventory/stocks')
-      // The API returns the array directly in res.data, not res.data.data
-      const stocksData = Array.isArray(res.data) ? res.data : (res.data.data || []);
-      // Only keep stocks with > 0 quantity
-      const availableStocks = stocksData.filter((s: Stock) => s.onHandQty > 0)
+      const res = await api.get('/inventory/stocks', { params: { limit: 1000 } })
+      const rawStocks = Array.isArray(res.data) ? res.data : (res.data?.data || [])
+      const availableStocks: Stock[] = rawStocks
+        .map((s: any) => ({
+          id: s.id,
+          productId: s.productId || s.product?.id || s.id,
+          batchId: s.batchId || null,
+          onHandQty: Number(s.availableQty ?? s.quantity ?? s.onHandQty ?? 0),
+          product: {
+            id: s.product?.id || s.id,
+            productCode: s.product?.productCode || s.productCode || '-',
+            productName: s.product?.productName || s.productName || 'Obat',
+            sellingPrice: Number(s.sellingPrice ?? s.product?.sellingPrice ?? 0),
+            unit: s.product?.usedUnit || s.product?.storageUnit || s.product?.unit || 'Unit',
+          },
+          batch: s.batch || undefined,
+        }))
+        .filter((s: Stock) => s.onHandQty > 0)
       setStocks(availableStocks)
     } catch (error: any) {
       console.error('Error fetching stocks:', error)

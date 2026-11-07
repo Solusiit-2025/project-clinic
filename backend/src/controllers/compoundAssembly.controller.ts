@@ -1,5 +1,7 @@
 import { Request, Response } from 'express'
 import { prisma } from '../lib/prisma'
+import { InventoryService } from '../services/inventory.service'
+import { roundCurrency } from '../utils/currency'
 
 /** Konversi ke tanggal WIB (UTC midnight) agar konsisten dengan semua jurnal */
 function toWIBDate(utcDate: Date = new Date()): Date {
@@ -171,7 +173,8 @@ export const assembleCompoundFormula = async (req: Request, res: Response) => {
         continue
       }
 
-      const availableStock = componentProduct.quantity || 0
+      const stockAvailability = await InventoryService.getAvailableStock(componentProduct.id, clinicId)
+      const availableStock = stockAvailability.totalAvailable
       componentDetails.push({
         productId: componentProduct.id,
         medicineName: item.medicine.medicineName,
@@ -200,57 +203,74 @@ export const assembleCompoundFormula = async (req: Request, res: Response) => {
     // 3. Proses assembly dalam transaction
     const result = await prisma.$transaction(async (tx) => {
       const mutations: any[] = []
-
-      // 3a. Kurangi stok bahan baku
-      for (const component of componentDetails) {
-        await tx.product.update({
-          where: { id: component.productId },
-          data: { quantity: { decrement: component.requiredQty } },
-        })
-
-        const mutation = await tx.inventoryMutation.create({
-          data: {
-            productId: component.productId,
-            branchId: clinicId,
-            type: 'OUT',
-            quantity: component.requiredQty,
-            referenceType: 'ASSEMBLY',
-            notes: `Digunakan untuk merakit ${quantity} unit ${formula.formulaName}${notes ? ` - ${notes}` : ''}`,
-            userId: userId || 'system',
-          },
-        })
-
-        mutations.push({
-          type: 'OUT',
-          productName: component.medicineName,
-          quantity: component.requiredQty,
-          mutationId: mutation.id,
-        })
-      }
-
-      // 3b. Hitung Cost & Harga Beli Produk Terlebih Dahulu
       let totalRawMaterialCost = 0
+
+      // 3a. Kurangi stok bahan baku via InventoryService.deductStock (FIFO pada InventoryStock & InventoryBatch)
       for (const component of componentDetails) {
-        const componentProduct = await tx.product.findUnique({
-          where: { id: component.productId },
-          select: { purchasePrice: true },
+        const picks = await InventoryService.deductStock(tx, {
+          productId: component.productId,
+          branchId: clinicId,
+          quantity: component.requiredQty,
+          userId: userId || 'system',
+          referenceType: 'ASSEMBLY',
+          notes: `Digunakan untuk merakit ${quantity} unit ${formula.formulaName}${notes ? ` - ${notes}` : ''}`,
+          skipSync: false,
+          fromReserved: false,
         })
-        if (componentProduct) {
-          totalRawMaterialCost += (componentProduct.purchasePrice || 0) * component.requiredQty
+
+        for (const pick of picks) {
+          totalRawMaterialCost = roundCurrency(totalRawMaterialCost + (pick.quantity * (pick.purchasePrice || 0)))
+          mutations.push({
+            type: 'OUT',
+            productName: component.medicineName,
+            quantity: pick.quantity,
+            mutationId: (pick as any).mutationId,
+          })
         }
       }
 
-      const totalProductionCost = totalRawMaterialCost + (formula.tuslahPrice || 0)
-      const costPerUnit = totalProductionCost / quantity
+      // 3b. Hitung Cost & Harga Beli Produk Racikan
+      const totalProductionCost = roundCurrency(totalRawMaterialCost + (formula.tuslahPrice || 0))
+      const costPerUnit = roundCurrency(totalProductionCost / quantity)
+      const sellingPrice = roundCurrency(targetProduct.sellingPrice || (costPerUnit * 1.3))
 
-      // 3c. Tambah stok produk racikan & update purchasePrice dengan COGS yang akurat
-      const updatedProduct = await tx.product.update({
-        where: { id: targetProduct.id },
-        data: { 
-          quantity: { increment: quantity },
-          purchasePrice: costPerUnit
+      // 3c. Buat Batch & InventoryStock untuk produk racikan agar muncul di Stok & Inventaris serta Rekonsiliasi GL
+      const batchNumber = `RACIK-${Date.now()}`
+      const expiryDate = new Date(Date.now() + 90 * 24 * 60 * 60 * 1000) // Default masa simpan racikan 90 hari
+
+      const assembledBatch = await tx.inventoryBatch.create({
+        data: {
+          branchId: clinicId,
+          productId: targetProduct.id,
+          batchNumber,
+          expiryDate,
+          purchasePrice: costPerUnit,
+          initialQty: quantity,
+          currentQty: quantity,
         },
       })
+
+      await tx.inventoryStock.create({
+        data: {
+          branchId: clinicId,
+          productId: targetProduct.id,
+          batchId: assembledBatch.id,
+          onHandQty: quantity,
+          unitCost: costPerUnit,
+          sellingPrice,
+        },
+      })
+
+      await tx.product.update({
+        where: { id: targetProduct.id },
+        data: {
+          purchasePrice: costPerUnit,
+          ...(targetProduct.sellingPrice ? {} : { sellingPrice }),
+        },
+      })
+
+      const syncedTotalQty = await InventoryService.syncProductQuantity(tx, targetProduct.id, clinicId)
+      const updatedProduct = { ...targetProduct, quantity: syncedTotalQty, purchasePrice: costPerUnit }
 
       // Update ProductMaster agar purchasePrice master sinkron dengan HPP aktual
       await tx.productMaster.update({
@@ -262,8 +282,11 @@ export const assembleCompoundFormula = async (req: Request, res: Response) => {
         data: {
           productId: targetProduct.id,
           branchId: clinicId,
+          batchId: assembledBatch.id,
           type: 'IN',
           quantity,
+          unitCost: costPerUnit,
+          sellingPrice,
           referenceType: 'ASSEMBLY',
           notes: `Hasil rakitan dari formula ${formula.formulaCode}${notes ? ` - ${notes}` : ''}`,
           userId: userId || 'system',

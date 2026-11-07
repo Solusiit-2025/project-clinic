@@ -580,12 +580,20 @@ export const reopenQueue = async (req: Request, res: Response) => {
       return res.status(400).json({ message: 'Antrian tidak dalam status selesai' })
     }
 
-    // 2. Check Invoice Status (Block if Paid)
+    // 2. Check Invoice Status (Block if Paid) & Prescription Status (Block if Already Dispensed)
     const invoices = queue.registration?.invoices || []
     const isPaid = invoices.some(inv => inv.status === 'paid')
     if (isPaid) {
       return res.status(400).json({ 
         message: 'Konsultasi tidak dapat dibuka kembali karena invoice pasien sudah lunas dibayarkan di Kasir.' 
+      })
+    }
+
+    const prescriptions = queue.registration?.medicalRecord?.prescriptions || []
+    const isDispensed = prescriptions.some(rx => rx.dispenseStatus === 'dispensed')
+    if (isDispensed) {
+      return res.status(400).json({
+        message: 'Konsultasi tidak dapat dibuka kembali karena obat pada resep sudah diserahkan di Farmasi (stok telah terpotong).'
       })
     }
 
@@ -608,33 +616,27 @@ export const reopenQueue = async (req: Request, res: Response) => {
       // 3.3. If there is a prescription, reset its dispenseStatus back to 'pending'
       const medicalRecord = queue.registration?.medicalRecord
       if (medicalRecord && medicalRecord.prescriptions.length > 0) {
+        const { InventoryService } = require('../services/inventory.service')
+        const { isExternalPrescriptionItem, resolvePrescriptionItemStockTargets } = require('./pharmacy.controller')
+
         for (const rx of medicalRecord.prescriptions) {
           // If the prescription was reserved (preparing or ready), unreserve stocks
           if (['preparing', 'ready'].includes(rx.dispenseStatus) && queue.clinicId) {
-            const { InventoryService } = require('../services/inventory.service')
             for (const item of rx.items) {
-               const isExternal = item.isExternal || item.instructions?.includes('(Apotek Luar)') || 
-                                  item.instructions?.includes('[Eksternal]') ||
-                                  item.instructions?.includes('Apotek Luar') ||
-                                  item.instructions?.includes('Eksternal');
-               if (isExternal) continue;
-
-               if (item.isRacikan) {
-                  for (const comp of item.components) {
-                     const product = await tx.product.findFirst({ 
-                       where: { masterProduct: { medicineId: comp.medicineId }, clinicId: queue.clinicId } 
-                     });
-                     if (product) {
-                       await InventoryService.unreserveStock(tx, product.id, queue.clinicId, comp.quantity * item.quantity, userId, rx.prescriptionNo);
-                     }
-                  }
-               } else if (item.medicineId) {
-                  const product = await tx.product.findFirst({ 
-                    where: { masterProduct: { medicineId: item.medicineId }, clinicId: queue.clinicId } 
-                  });
-                  if (product) {
-                    await InventoryService.unreserveStock(tx, product.id, queue.clinicId, item.quantity, userId, rx.prescriptionNo);
-                  }
+               if (isExternalPrescriptionItem(item)) continue;
+               const targets = await resolvePrescriptionItemStockTargets(tx, item, queue.clinicId, 'UNRESERVE');
+               for (const target of targets) {
+                 if (target.product) {
+                   await InventoryService.unreserveStock(
+                     tx,
+                     target.product.id,
+                     queue.clinicId,
+                     target.quantity,
+                     userId,
+                     rx.prescriptionNo,
+                     `Pelepasan reservasi karena pembukaan kembali konsultasi (${rx.prescriptionNo})`
+                   );
+                 }
                }
             }
           }
@@ -672,26 +674,79 @@ export const reopenQueue = async (req: Request, res: Response) => {
  */
 export const deleteQueue = async (req: Request, res: Response) => {
   const { id } = req.params;
+  const userId = (req as any).user?.id || 'SYSTEM';
   try {
     const queue = await prisma.queueNumber.findUnique({
       where: { id },
-      include: { registration: true }
+      include: {
+        registration: {
+          include: {
+            invoices: true,
+            medicalRecord: {
+              include: {
+                prescriptions: {
+                  include: {
+                    items: { include: { components: true } }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
     });
 
     if (!queue) {
       return res.status(404).json({ message: 'Antrian tidak ditemukan' });
     }
 
+    const invoices = queue.registration?.invoices || [];
+    if (invoices.some(inv => inv.status === 'paid' || inv.isPosted)) {
+      return res.status(400).json({
+        message: 'Antrian tidak dapat dihapus karena invoice sudah dibayar atau terposting ke Buku Besar.'
+      });
+    }
+
+    const prescriptions = queue.registration?.medicalRecord?.prescriptions || [];
+    if (prescriptions.some(rx => rx.dispenseStatus === 'dispensed')) {
+      return res.status(400).json({
+        message: 'Antrian tidak dapat dihapus karena obat resep sudah diserahkan di Farmasi (stok telah terpotong).'
+      });
+    }
+
     await prisma.$transaction(async (tx) => {
+      // 0. Release any reserved pharmacy stock before deleting
+      if (queue.clinicId && prescriptions.length > 0) {
+        const { InventoryService } = require('../services/inventory.service');
+        const { isExternalPrescriptionItem, resolvePrescriptionItemStockTargets } = require('./pharmacy.controller');
+
+        for (const rx of prescriptions) {
+          if (['preparing', 'ready'].includes(rx.dispenseStatus)) {
+            for (const item of rx.items) {
+              if (isExternalPrescriptionItem(item)) continue;
+              const targets = await resolvePrescriptionItemStockTargets(tx, item, queue.clinicId, 'UNRESERVE');
+              for (const target of targets) {
+                if (target.product) {
+                  await InventoryService.unreserveStock(
+                    tx,
+                    target.product.id,
+                    queue.clinicId,
+                    target.quantity,
+                    userId,
+                    rx.prescriptionNo,
+                    `Pelepasan reservasi karena penghapusan antrian (${rx.prescriptionNo})`
+                  );
+                }
+              }
+            }
+          }
+        }
+      }
+
       // 1. Delete associated Invoice if exists
       if (queue.registrationId) {
-        const invoices = await tx.invoice.findMany({
-          where: { registrationId: queue.registrationId }
-        });
         for (const invoice of invoices) {
-          // delete invoice items first
           await tx.invoiceItem.deleteMany({ where: { invoiceId: invoice.id } });
-          // delete invoice
           await tx.invoice.delete({ where: { id: invoice.id } });
         }
       }
@@ -701,9 +756,7 @@ export const deleteQueue = async (req: Request, res: Response) => {
 
       // 3. Delete Registration
       if (queue.registrationId) {
-        // Also delete LabOrders
         await tx.labOrder.deleteMany({ where: { registrationId: queue.registrationId } });
-        
         await tx.registration.delete({ where: { id: queue.registrationId } });
       }
     });

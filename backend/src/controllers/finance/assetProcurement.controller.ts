@@ -117,14 +117,16 @@ export const getPOs = async (req: Request, res: Response) => {
 export const receiveGoods = async (req: Request, res: Response) => {
   try {
     const { id } = req.params
-    // Simple receive logic: receive all
     const po = await prisma.assetProcurement.findUnique({
       where: { id },
       include: { items: true }
     })
     
     if (!po) return res.status(404).json({ error: 'PO not found' })
-    
+    if (po.status === 'RECEIVED') return res.status(400).json({ error: 'PO sudah pernah diterima (RECEIVED)' })
+
+    const targetClinicId = po.branchId || (req as any).clinicId
+
     await prisma.$transaction(async (tx) => {
       // 1. Update status
       await tx.assetProcurement.update({
@@ -138,6 +140,94 @@ export const receiveGoods = async (req: Request, res: Response) => {
           where: { id: item.id },
           data: { receivedQty: item.requestedQty }
         })
+      }
+
+      // 3. Catat Jurnal Pengakuan Aset Tetap & Hutang/DP ke General Ledger (idempotent)
+      const existingJournal = await tx.journalEntry.findFirst({
+        where: { referenceNo: po.procurementNo, entryType: 'SYSTEM' }
+      })
+
+      if (!existingJournal && po.totalAmount > 0) {
+        // Resolve Fixed Asset COA (1-2101)
+        const sysAsset = await tx.systemAccount.findFirst({
+          where: { key: 'FIXED_ASSET', OR: [{ clinicId: targetClinicId }, { clinicId: null }] },
+          include: { coa: true },
+          orderBy: { clinicId: 'desc' }
+        })
+        let assetCoa = sysAsset?.coa || await tx.chartOfAccount.findFirst({
+          where: { code: { startsWith: '1-2101' }, OR: [{ clinicId: targetClinicId }, { clinicId: null }] },
+          orderBy: { clinicId: 'desc' }
+        })
+        if (!assetCoa) {
+          assetCoa = await tx.chartOfAccount.findFirst({
+            where: { category: 'ASSET', accountType: 'DETAIL', code: { startsWith: '1-2' }, OR: [{ clinicId: targetClinicId }, { clinicId: null }] }
+          })
+        }
+
+        // Resolve Liability COA (Hutang Leasing 2-1201 atau Hutang Usaha 2-1101)
+        let liabilityCoa = await tx.chartOfAccount.findFirst({
+          where: {
+            OR: [{ name: { contains: 'Hutang Leasing' } }, { code: { startsWith: '2-1201' } }],
+            AND: [{ OR: [{ clinicId: targetClinicId }, { clinicId: null }] }]
+          },
+          orderBy: { clinicId: 'desc' }
+        })
+        if (!liabilityCoa) {
+          liabilityCoa = await tx.chartOfAccount.findFirst({
+            where: { code: { startsWith: '2-1101' }, OR: [{ clinicId: targetClinicId }, { clinicId: null }] },
+            orderBy: { clinicId: 'desc' }
+          })
+        }
+
+        const dpAmount = Math.max(0, po.downPayment || 0)
+        const remainingLiability = Math.max(0, po.totalAmount - dpAmount)
+
+        let cashCoa = null
+        if (dpAmount > 0) {
+          cashCoa = await tx.chartOfAccount.findFirst({
+            where: { code: { startsWith: '1-1101' }, OR: [{ clinicId: targetClinicId }, { clinicId: null }] },
+            orderBy: { clinicId: 'desc' }
+          })
+        }
+
+        if (assetCoa && liabilityCoa) {
+          const details: { coaId: string; debit: number; credit: number; description: string }[] = [
+            {
+              coaId: assetCoa.id,
+              debit: po.totalAmount,
+              credit: 0,
+              description: `Penerimaan Aset Tetap PO ${po.procurementNo}`
+            }
+          ]
+          if (dpAmount > 0 && cashCoa) {
+            details.push({
+              coaId: cashCoa.id,
+              debit: 0,
+              credit: dpAmount,
+              description: `Uang Muka (DP) Aset PO ${po.procurementNo}`
+            })
+          }
+          const creditLiability = (dpAmount > 0 && cashCoa) ? remainingLiability : po.totalAmount
+          if (creditLiability > 0) {
+            details.push({
+              coaId: liabilityCoa.id,
+              debit: 0,
+              credit: creditLiability,
+              description: `Pengakuan Kewajiban Aset PO ${po.procurementNo}`
+            })
+          }
+
+          await tx.journalEntry.create({
+            data: {
+              date: new Date(),
+              referenceNo: po.procurementNo,
+              description: `Penerimaan Pengadaan Aset PO ${po.procurementNo} (${po.supplierName || 'Vendor'})`,
+              entryType: 'SYSTEM',
+              clinicId: targetClinicId,
+              details: { create: details }
+            }
+          })
+        }
       }
     })
     
@@ -160,6 +250,8 @@ export const payInstallment = async (req: Request, res: Response) => {
     if (!schedule || schedule.status === 'PAID') {
       return res.status(400).json({ error: 'Invalid or already paid schedule' })
     }
+
+    const targetClinicId = clinicId || schedule.procurement.branchId || (req as any).clinicId
     
     // Resolve COA for Liability (Hutang Aset) and Interest Expense (Beban Bunga)
     let kasAccount = null
@@ -171,24 +263,35 @@ export const payInstallment = async (req: Request, res: Response) => {
     }
     if (!kasAccount) {
       kasAccount = await prisma.chartOfAccount.findFirst({
-        where: { code: { startsWith: '1-110' }, clinicId }
+        where: { code: { startsWith: '1-110' }, OR: [{ clinicId: targetClinicId }, { clinicId: null }] },
+        orderBy: { clinicId: 'desc' }
       })
     }
     
     if (!kasAccount) return res.status(400).json({ error: 'Kas account not found' })
       
-    // find or create Hutang Leasing
+    // Find or create Hutang Leasing (deterministic lookup across branch & global)
     let liabilityCoa = await prisma.chartOfAccount.findFirst({
-      where: { name: { contains: 'Hutang Leasing' }, clinicId }
+      where: {
+        OR: [{ name: { contains: 'Hutang Leasing' } }, { code: { startsWith: '2-1201' } }],
+        AND: [{ OR: [{ clinicId: targetClinicId }, { clinicId: null }] }]
+      },
+      orderBy: { clinicId: 'desc' }
     })
+    if (!liabilityCoa) {
+      liabilityCoa = await prisma.chartOfAccount.findFirst({
+        where: { code: { startsWith: '2-1101' }, OR: [{ clinicId: targetClinicId }, { clinicId: null }] },
+        orderBy: { clinicId: 'desc' }
+      })
+    }
     if (!liabilityCoa) {
       liabilityCoa = await prisma.chartOfAccount.create({
         data: {
-          code: '2-1201-' + Math.floor(Math.random() * 10000).toString().padStart(4, '0'),
+          code: `2-1201-${targetClinicId ? targetClinicId.slice(0, 4).toUpperCase() : '0001'}`,
           name: 'Hutang Leasing Aset',
           category: 'LIABILITY',
           accountType: 'DETAIL',
-          clinicId,
+          clinicId: targetClinicId,
           isActive: true
         }
       })
@@ -197,16 +300,20 @@ export const payInstallment = async (req: Request, res: Response) => {
     let interestCoa = null
     if (schedule.interestAmount > 0) {
       interestCoa = await prisma.chartOfAccount.findFirst({
-        where: { name: { contains: 'Beban Bunga' }, clinicId }
+        where: {
+          OR: [{ name: { contains: 'Beban Bunga' } }, { code: { startsWith: '6-2101' } }],
+          AND: [{ OR: [{ clinicId: targetClinicId }, { clinicId: null }] }]
+        },
+        orderBy: { clinicId: 'desc' }
       })
       if (!interestCoa) {
         interestCoa = await prisma.chartOfAccount.create({
           data: {
-            code: '6-2101-K001',
+            code: `6-2101-${targetClinicId ? targetClinicId.slice(0, 4).toUpperCase() : '0001'}`,
             name: 'Beban Bunga Leasing',
             category: 'EXPENSE',
             accountType: 'DETAIL',
-            clinicId,
+            clinicId: targetClinicId,
             isActive: true
           }
         })
@@ -221,7 +328,7 @@ export const payInstallment = async (req: Request, res: Response) => {
           referenceNo: `PAY-AST-${schedule.id.slice(0,6)}`,
           description: `Pembayaran Cicilan Aset PO ${schedule.procurement.procurementNo}`,
           entryType: 'SYSTEM',
-          clinicId,
+          clinicId: targetClinicId,
         }
       })
       

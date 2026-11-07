@@ -3,6 +3,9 @@ import { PrismaClient, Prisma } from '@prisma/client'
 import { OdontogramStateSchema } from '../types/odontogram.schema'
 
 import { prisma } from '../lib/prisma'
+import { InventoryService } from '../services/inventory.service'
+import { isExternalPrescriptionItem, resolvePrescriptionItemStockTargets } from './pharmacy.controller'
+import { resolveStockSellingPrice } from '../utils/inventoryValuation'
 
 /** Konversi ke tanggal WIB (UTC midnight) agar konsisten */
 function toWIBDate(utcDate: Date = new Date()): Date {
@@ -428,53 +431,54 @@ export const saveDoctorConsultation = async (req: Request, res: Response) => {
             return validMedicineIds.has(item.medicineId)
           })
 
-          // SERVER-SIDE STOCK VALIDATION: Read real-time stock from DB to prevent race conditions
-          // Check current stock against prescriptions from the PRODUCT table (the actual stock)
-          for (const item of safePrescriptions) {
-            const isExternal = item.isExternal || 
-                               item.instructions?.includes('(Apotek Luar)') || 
-                               item.instructions?.includes('[Eksternal]') ||
-                               item.instructions?.includes('Apotek Luar') ||
-                               item.instructions?.includes('Eksternal');
-            if (isExternal) continue;
+          // Check existing prescription first (handle reopen & reservation cleanup)
+          const existingPrescription = await tx.prescription.findFirst({
+            where: { medicalRecordId: mr.id },
+            include: { items: { include: { components: true } } }
+          })
 
-            if (item.isRacikan) {
-              for (const comp of item.components) {
-                const product = await tx.product.findFirst({
-                  where: {
-                    clinicId: mr.clinicId,
-                    masterProduct: { medicineId: comp.medicineId }
-                  },
-                  select: { id: true, quantity: true, productName: true }
-                })
-                if (product) {
-                  const requiredQty = (parseFloat(comp.quantity) || 0) * (parseInt(item.quantity) || 0)
-                  if (requiredQty > product.quantity) {
-                    throw new Error(`Stok tidak mencukupi untuk bahan racikan ${product.productName}: dibutuhkan ${requiredQty}, tersedia ${product.quantity}`)
-                  }
-                }
-              }
-            } else {
-              const product = await tx.product.findFirst({
-                where: {
-                  clinicId: mr.clinicId,
-                  masterProduct: { medicineId: item.medicineId }
-                },
-                select: { id: true, quantity: true, productName: true }
-              })
-              if (product) {
-                const requestedQty = parseInt(item.quantity) || 0
-                if (requestedQty > product.quantity) {
-                  throw new Error(`Stok tidak mencukupi untuk ${product.productName}: dibutuhkan ${requestedQty}, tersedia ${product.quantity}`)
+          // If existing prescription was reserved ('preparing' or 'ready') and not yet dispensed, release old reservation first
+          if (
+            existingPrescription &&
+            ['preparing', 'ready'].includes(existingPrescription.dispenseStatus) &&
+            mr.clinicId
+          ) {
+            for (const oldItem of existingPrescription.items) {
+              if (isExternalPrescriptionItem(oldItem)) continue
+              const targets = await resolvePrescriptionItemStockTargets(tx, oldItem, mr.clinicId, 'UNRESERVE')
+              for (const t of targets) {
+                if (t.product) {
+                  await InventoryService.unreserveStock(
+                    tx,
+                    t.product.id,
+                    mr.clinicId,
+                    t.quantity,
+                    (req as any).user?.id || 'SYSTEM',
+                    existingPrescription.prescriptionNo,
+                    `Pelepasan reservasi karena pembaruan resep oleh Dokter (${existingPrescription.prescriptionNo})`
+                  )
                 }
               }
             }
           }
 
-          // Only create prescription if none exists yet for this medical record (prevent duplicate on reopen)
-          const existingPrescription = await tx.prescription.findFirst({
-            where: { medicalRecordId: mr.id }
-          })
+          // SERVER-SIDE STOCK VALIDATION: Read real-time available stock from InventoryStock (onHandQty - reservedQty)
+          if (mr.clinicId && existingPrescription?.dispenseStatus !== 'dispensed') {
+            for (const item of safePrescriptions) {
+              if (isExternalPrescriptionItem(item)) continue
+              const targets = await resolvePrescriptionItemStockTargets(tx, item, mr.clinicId, 'RESERVE')
+              for (const target of targets) {
+                if (target.product) {
+                  const avail = await InventoryService.getAvailableStock(target.product.id, mr.clinicId, tx)
+                  if (target.quantity > avail.totalAvailable) {
+                    throw new Error(
+                      `Stok tidak mencukupi untuk ${target.product.productName}: dibutuhkan ${target.quantity}, tersedia ${avail.totalAvailable}`
+                    )
+                  }
+                }
+              }
+            }
+          }
 
           if (!existingPrescription && safePrescriptions.length > 0) {
             const pCount = await tx.prescription.count()
@@ -498,7 +502,7 @@ export const saveDoctorConsultation = async (req: Request, res: Response) => {
                     frequency: item.frequency,
                     duration: item.duration,
                     instructions: item.instructions,
-                    isExternal: !!item.isExternal,
+                    isExternal: isExternalPrescriptionItem(item),
                     tuslahPrice: parseFloat(item.tuslahPrice) || 0,
                     components: item.isRacikan && Array.isArray(item.components) ? {
                       create: item.components
@@ -513,8 +517,8 @@ export const saveDoctorConsultation = async (req: Request, res: Response) => {
                 }
               }
             })
-          } else if (existingPrescription) {
-            // Update existing prescription items (reopen case)
+          } else if (existingPrescription && existingPrescription.dispenseStatus !== 'dispensed') {
+            // Update existing prescription items (reopen case, only if not yet dispensed)
             await tx.prescriptionItem.deleteMany({ where: { prescriptionId: existingPrescription.id } })
             for (const item of safePrescriptions) {
               await tx.prescriptionItem.create({
@@ -529,7 +533,7 @@ export const saveDoctorConsultation = async (req: Request, res: Response) => {
                   frequency: item.frequency,
                   duration: item.duration,
                   instructions: item.instructions,
-                  isExternal: !!item.isExternal,
+                  isExternal: isExternalPrescriptionItem(item),
                   tuslahPrice: parseFloat(item.tuslahPrice) || 0,
                   components: item.isRacikan && Array.isArray(item.components) ? {
                     create: item.components
@@ -541,6 +545,18 @@ export const saveDoctorConsultation = async (req: Request, res: Response) => {
                       }))
                   } : undefined
                 }
+              })
+            }
+
+            if (existingPrescription.dispenseStatus !== 'pending') {
+              await tx.prescription.update({
+                where: { id: existingPrescription.id },
+                data: {
+                  dispenseStatus: 'pending',
+                  pharmacistId: null,
+                  dispenseDate: null,
+                  counselingGiven: false,
+                },
               })
             }
           }
@@ -1191,7 +1207,7 @@ export const getMedicalRecordByRegistration = async (req: Request, res: Response
         }
 
         // Populate clinic-specific medicine stock for prescription items and components
-        if (mr.prescriptions && mr.prescriptions.length > 0) {
+        if (mr.prescriptions && mr.prescriptions.length > 0 && mr.clinicId) {
             for (const rx of mr.prescriptions) {
                 if (rx.items && rx.items.length > 0) {
                     for (const item of rx.items) {
@@ -1201,12 +1217,16 @@ export const getMedicalRecordByRegistration = async (req: Request, res: Response
                                     clinicId: mr.clinicId,
                                     masterProduct: { medicineId: item.medicineId }
                                 },
-                                select: { quantity: true, sellingPrice: true }
+                                include: {
+                                    branchPrices: { where: { branchId: mr.clinicId } },
+                                    masterProduct: true,
+                                }
                             })
                             if (item.medicine) {
                                 const med: any = item.medicine;
-                                med.stock = product ? product.quantity : 0;
-                                med.sellingPrice = product ? product.sellingPrice : 0;
+                                const avail = product ? await InventoryService.getAvailableStock(product.id, mr.clinicId) : { totalAvailable: 0 };
+                                med.stock = avail.totalAvailable;
+                                med.sellingPrice = product ? resolveStockSellingPrice({ branchId: mr.clinicId, product }) : 0;
                             }
                         }
 
@@ -1218,12 +1238,16 @@ export const getMedicalRecordByRegistration = async (req: Request, res: Response
                                             clinicId: mr.clinicId,
                                             masterProduct: { medicineId: comp.medicineId }
                                         },
-                                        select: { quantity: true, sellingPrice: true }
+                                        include: {
+                                            branchPrices: { where: { branchId: mr.clinicId } },
+                                            masterProduct: true,
+                                        }
                                     })
                                     if (comp.medicine) {
                                         const med: any = comp.medicine;
-                                        med.stock = product ? product.quantity : 0;
-                                        med.sellingPrice = product ? product.sellingPrice : 0;
+                                        const avail = product ? await InventoryService.getAvailableStock(product.id, mr.clinicId) : { totalAvailable: 0 };
+                                        med.stock = avail.totalAvailable;
+                                        med.sellingPrice = product ? resolveStockSellingPrice({ branchId: mr.clinicId, product }) : 0;
                                     }
                                 }
                             }

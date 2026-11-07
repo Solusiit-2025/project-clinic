@@ -39,7 +39,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
     )
   }
 
-  const staffRoles = ['SUPER_ADMIN', 'ADMIN', 'RECEPTIONIST', 'FARMASI', 'ACCOUNTING', 'LOGISTIC', 'STAFF']
+  const staffRoles = ['SUPER_ADMIN', 'ADMIN', 'RECEPTIONIST', 'FARMASI', 'ACCOUNTING', 'LOGISTIC', 'STAFF', 'NURSE']
   if (!isAuthenticated || !staffRoles.includes(user?.role ?? '')) return null
 
   return (

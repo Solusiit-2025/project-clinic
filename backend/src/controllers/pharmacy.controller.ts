@@ -1,7 +1,118 @@
 import { Request, Response } from 'express'
+import { Prisma } from '@prisma/client'
 import { prisma } from '../lib/prisma'
 import { InventoryService } from '../services/inventory.service'
-import { syncInventoryToLedger } from '../services/inventoryLedger.service'
+import {
+  syncInventoryToLedger,
+  syncClinicInventoryValuationToGL,
+} from '../services/inventoryLedger.service'
+import { resolveStockSellingPrice } from '../utils/inventoryValuation'
+import { roundCurrency } from '../utils/currency'
+
+function roundQty(val: number): number {
+  return Math.round((Number(val) + Number.EPSILON) * 10000) / 10000
+}
+
+export function isExternalPrescriptionItem(item: any): boolean {
+  return Boolean(
+    item?.isExternal ||
+      item?.instructions?.includes('(Apotek Luar)') ||
+      item?.instructions?.includes('[Eksternal]') ||
+      item?.instructions?.includes('Apotek Luar') ||
+      item?.instructions?.includes('Eksternal')
+  )
+}
+
+/**
+ * Helper terpadu untuk menghitung kebutuhan produk & kuantitas stok dari sebuah PrescriptionItem
+ * (mendukung Obat Tunggal, Racikan Pre-Assembled, maupun Komponen Bahan Baku Racikan).
+ */
+export async function resolvePrescriptionItemStockTargets(
+  tx: Prisma.TransactionClient,
+  item: any,
+  clinicId: string,
+  mode: 'RESERVE' | 'UNRESERVE' | 'DEDUCT'
+): Promise<Array<{ product: any; quantity: number; medicineName: string }>> {
+  if (isExternalPrescriptionItem(item)) return []
+
+  const parentQty = Math.max(1, Number(item.quantity) || 1)
+
+  if (!item.isRacikan) {
+    const medicineId = item.medicineId || item.medicine?.id
+    if (!medicineId) return []
+
+    const product = await tx.product.findFirst({
+      where: {
+        masterProduct: { medicineId },
+        clinicId,
+      },
+      include: { masterProduct: true },
+    })
+
+    const medName = item.medicine?.medicineName || product?.productName || 'Obat'
+    return [{ product, quantity: roundQty(parentQty), medicineName: medName }]
+  }
+
+  // Untuk obat racikan:
+  // 1. Cek apakah formula ini memiliki produk jadi (pre-assembled) di klinik ini
+  if (item.formulaId) {
+    const assembledProduct = await tx.product.findFirst({
+      where: {
+        clinicId,
+        isActive: true,
+        masterProduct: { compoundFormulaId: item.formulaId },
+      },
+      include: { masterProduct: true },
+    })
+
+    if (assembledProduct) {
+      const stockInfo = await InventoryService.getAvailableStock(assembledProduct.id, clinicId, tx)
+      const useAssembled =
+        (mode === 'RESERVE' && stockInfo.totalAvailable >= parentQty) ||
+        (mode === 'UNRESERVE' && stockInfo.totalReserved >= parentQty) ||
+        (mode === 'DEDUCT' && stockInfo.totalOnHand >= parentQty)
+
+      if (useAssembled) {
+        return [
+          {
+            product: assembledProduct,
+            quantity: roundQty(parentQty),
+            medicineName: item.racikanName || assembledProduct.productName || 'Obat Racikan',
+          },
+        ]
+      }
+    }
+  }
+
+  // 2. Gunakan bahan baku komponen racikan (comp.quantity adalah takaran per 1 bungkus/unit racikan)
+  const targets: Array<{ product: any; quantity: number; medicineName: string }> = []
+  const components = item.components || []
+
+  for (const comp of components) {
+    const compMedId = comp.medicineId || comp.medicine?.id
+    if (!compMedId) continue
+
+    const product = await tx.product.findFirst({
+      where: {
+        masterProduct: { medicineId: compMedId },
+        clinicId,
+      },
+      include: { masterProduct: true },
+    })
+
+    const totalCompQty = roundQty((Number(comp.quantity) || 0) * parentQty)
+    if (totalCompQty <= 0) continue
+
+    const medName = comp.medicine?.medicineName || product?.productName || 'Bahan Racikan'
+    targets.push({
+      product,
+      quantity: totalCompQty,
+      medicineName: medName,
+    })
+  }
+
+  return targets
+}
 
 /**
  * Get active pharmacy queues / prescriptions
@@ -113,9 +224,19 @@ export const getPrescriptionById = async (req: Request, res: Response) => {
 
     // Enrich items with current stock data
     const clinicId = (prescription as any).medicalRecord?.clinicId;
+
+    if (prescription.pharmacistId) {
+      const pharmacistUser = await prisma.user.findUnique({
+        where: { id: prescription.pharmacistId },
+        select: { id: true, name: true, email: true },
+      });
+      (prescription as any).pharmacistName = pharmacistUser?.name || pharmacistUser?.email || null;
+    }
     
     if (clinicId) {
       const enrichedItems = await Promise.all(prescription.items.map(async (item) => {
+        const parentQty = Math.max(1, Number(item.quantity) || 1);
+
         // Handle Standard Medicine
         if (item.medicineId && !item.isRacikan) {
           const product = await prisma.product.findFirst({
@@ -123,41 +244,71 @@ export const getPrescriptionById = async (req: Request, res: Response) => {
               masterProduct: { medicineId: item.medicineId },
               clinicId: clinicId
             },
-            select: { id: true, usedUnit: true, storageUnit: true, sellingPrice: true }
+            include: {
+              branchPrices: { where: { branchId: clinicId } },
+              masterProduct: true,
+            }
           });
 
           if (product) {
             const stock = await InventoryService.getAvailableStock(product.id, clinicId);
-            (item as any).availableStock = stock.totalAvailable;
+            // Jika resep sedang dalam status preparing/ready, stok miliknya sudah masuk ke reservedQty,
+            // sehingga untuk tampilan kecukupan resep ini kita tambahkan kembali porsinya.
+            const isCurrentlyReserved = ['preparing', 'ready'].includes(prescription.dispenseStatus);
+            const effectiveAvailable = isCurrentlyReserved
+              ? stock.totalAvailable + parentQty
+              : stock.totalAvailable;
+            (item as any).availableStock = roundQty(effectiveAvailable);
+            (item as any).onHandStock = stock.totalOnHand;
             (item as any).usedUnit = product.usedUnit;
             (item as any).storageUnit = product.storageUnit;
-            (item as any).sellingPrice = product.sellingPrice;
+            (item as any).sellingPrice = resolveStockSellingPrice({ branchId: clinicId, product });
           } else {
             (item as any).availableStock = 0;
+            (item as any).onHandStock = 0;
           }
         }
 
         // Handle Racikan Components
         if (item.components && item.components.length > 0) {
-          let totalRacikanPrice = 0;
+          let compPricePerRacik = 0;
+          let anyComponentShort = false;
+          const isCurrentlyReserved = ['preparing', 'ready'].includes(prescription.dispenseStatus);
+
           await Promise.all(item.components.map(async (comp) => {
             const product = await prisma.product.findFirst({
               where: {
                 masterProduct: { medicineId: comp.medicineId },
                 clinicId: clinicId
               },
-              select: { id: true, usedUnit: true, storageUnit: true, sellingPrice: true }
+              include: {
+                branchPrices: { where: { branchId: clinicId } },
+                masterProduct: true,
+              }
             });
+
+            const requiredTotalQty = roundQty((Number(comp.quantity) || 0) * parentQty);
+            (comp as any).requiredQty = requiredTotalQty;
 
             if (product) {
               const stock = await InventoryService.getAvailableStock(product.id, clinicId);
-              (comp as any).availableStock = stock.totalAvailable;
+              const effectiveAvailable = isCurrentlyReserved
+                ? stock.totalAvailable + requiredTotalQty
+                : stock.totalAvailable;
+              const sellPrice = resolveStockSellingPrice({ branchId: clinicId, product });
+              (comp as any).availableStock = roundQty(effectiveAvailable);
+              (comp as any).onHandStock = stock.totalOnHand;
               (comp as any).usedUnit = product.usedUnit;
               (comp as any).storageUnit = product.storageUnit;
-              (comp as any).sellingPrice = product.sellingPrice;
-              totalRacikanPrice += (product.sellingPrice || 0) * (comp.quantity || 0);
+              (comp as any).sellingPrice = sellPrice;
+              (comp as any).isShort = roundQty(effectiveAvailable) < requiredTotalQty;
+              if ((comp as any).isShort) anyComponentShort = true;
+              compPricePerRacik += sellPrice * (Number(comp.quantity) || 0);
             } else {
               (comp as any).availableStock = 0;
+              (comp as any).onHandStock = 0;
+              (comp as any).isShort = true;
+              anyComponentShort = true;
             }
           }));
 
@@ -170,10 +321,13 @@ export const getPrescriptionById = async (req: Request, res: Response) => {
               });
               if (formula) formulaTuslah = formula.tuslahPrice || 0;
             }
-            const parentQty = item.quantity || 1;
-            (item as any).sellingPrice = parentQty > 0 ? (totalRacikanPrice + formulaTuslah) / parentQty : 0;
+            const totalRacikanPrice = roundCurrency((compPricePerRacik * parentQty) + formulaTuslah);
+            (item as any).sellingPrice = parentQty > 0 ? roundCurrency(totalRacikanPrice / parentQty) : 0;
+            (item as any).totalRacikanPrice = totalRacikanPrice;
+            (item as any).tuslahPrice = formulaTuslah;
             (item as any).usedUnit = (item as any).unit || 'Racik';
             (item as any).storageUnit = (item as any).unit || 'Racik';
+            (item as any).isShort = anyComponentShort;
           }
         }
 
@@ -244,106 +398,54 @@ export const updateDispenseStatus = async (req: Request, res: Response) => {
     // Attempting to finish dispensing
     if (status === 'dispensed' && prescription.dispenseStatus !== 'dispensed') {
       const clinicId = prescription.medicalRecord?.clinicId
+      if (!clinicId) {
+        return res.status(400).json({ message: 'Klinik asal resep tidak ditemukan.' })
+      }
 
       await prisma.$transaction(async (tx) => {
-         // BULK FETCH ALL RELATED PRODUCTS
-         const requiredMedicineIds: string[] = [];
-         for (const item of prescription.items) {
-           const isExternal = item.instructions?.includes('(Apotek Luar)') || 
-                              item.instructions?.includes('[Eksternal]') ||
-                              item.instructions?.includes('Apotek Luar') ||
-                              item.instructions?.includes('Eksternal');
-           if (isExternal) continue;
-
-           if (item.isRacikan) {
-             (item as any).components?.forEach((comp: any) => {
-                if (comp.medicine) requiredMedicineIds.push(comp.medicine.id);
-             });
-           } else if (item.medicine) {
-             requiredMedicineIds.push(item.medicine.id);
-           }
-         }
-
-         const products = await tx.product.findMany({
-            where: {
-               masterProduct: { medicineId: { in: requiredMedicineIds } },
-               clinicId: clinicId
-            },
-            include: { masterProduct: true }
-         });
-
-         const productMap = new Map<string, any>();
-         products.forEach(p => {
-            if (p.masterProduct?.medicineId) {
-               productMap.set(p.masterProduct.medicineId, p);
-            }
-         });
-
          const deductedProductIds: string[] = [];
          const createdMutationIds: string[] = []; // Kumpulkan mutation IDs untuk GL sync
+         const wasReserved = ['preparing', 'ready'].includes(prescription.dispenseStatus);
 
-         // Deduct Stock
+         // Deduct Stock using unified target resolver (supports standard meds, pre-assembled racikan, and racikan components * parentQty)
          for (const item of prescription.items) {
-             const isExternal = item.instructions?.includes('(Apotek Luar)') || 
-                                item.instructions?.includes('[Eksternal]') ||
-                                item.instructions?.includes('Apotek Luar') ||
-                                item.instructions?.includes('Eksternal');
-             if (isExternal) continue;
-             
-             // Core deduction handler using FIFO
-             const deductItem = async (medicineId: string, medicineName: string, reqQty: number) => {
-                const product = productMap.get(medicineId);
+             if (isExternalPrescriptionItem(item)) continue;
 
-                if (!product) {
-                   throw new Error(`Produk untuk obat ${medicineName} tidak ditemukan di klinik ini.`)
+             const targets = await resolvePrescriptionItemStockTargets(tx, item, clinicId, 'DEDUCT');
+             for (const target of targets) {
+                if (!target.product) {
+                   throw new Error(`Produk untuk obat ${target.medicineName} tidak ditemukan di inventaris klinik ini.`);
                 }
 
-                const wasReserved = ['preparing', 'ready'].includes(prescription.dispenseStatus);
-
                 const picks = await InventoryService.deductStock(tx, {
-                    productId: product.id,
-                    branchId: clinicId as string,
-                    quantity: reqQty,
+                    productId: target.product.id,
+                    branchId: clinicId,
+                    quantity: target.quantity,
                     userId: pharmacistId || 'SYSTEM',
                     referenceType: 'PHARMACY_DISPENSING',
                     referenceId: id,
-                    notes: `Dispensing for Prescription ${prescription.prescriptionNo}`,
+                    notes: `Dispensing Resep ${prescription.prescriptionNo}${item.isRacikan ? ` (${item.racikanName || 'Racikan'})` : ''}`,
                     skipSync: true,
                     fromReserved: wasReserved
                 });
 
-                deductedProductIds.push(product.id);
+                deductedProductIds.push(target.product.id);
 
-                // Kumpulkan mutation IDs dari picks
                 for (const pick of picks) {
                    if ((pick as any).mutationId) {
                      createdMutationIds.push((pick as any).mutationId);
                    }
                 }
              }
-
-             if (item.isRacikan) {
-                for (const comp of (item as any).components) {
-                   if (comp.medicine) {
-                        const requiredQty = comp.quantity;
-                        await deductItem(comp.medicine.id, comp.medicine.medicineName, requiredQty)
-                   }
-                }
-             } else {
-                  const medicine = item.medicine
-                  if (medicine && clinicId) {
-                     await deductItem(medicine.id, medicine.medicineName, item.quantity as number)
-                  }
-              }
          }
 
          // BULK SYNC ALL DEDUCTED PRODUCTS
          if (deductedProductIds.length > 0) {
              const uniqueProductIds = [...new Set(deductedProductIds)];
-             await InventoryService.syncMultipleProductsQuantity(tx, uniqueProductIds, clinicId!);
+             await InventoryService.syncMultipleProductsQuantity(tx, uniqueProductIds, clinicId);
          }
 
-         // --- GL SYNC: Buat jurnal HPP per mutasi (Debit 5-1101, Kredit 1-1301) ---
+         // --- GL SYNC: Buat jurnal HPP per mutasi (Debit 5-1101, Kredit 1-1301/1302/1303) ---
          // Idempotent — tidak akan dobel meski dipanggil ulang
          for (const mutationId of createdMutationIds) {
             try {
@@ -352,6 +454,12 @@ export const updateDispenseStatus = async (req: Request, res: Response) => {
                console.error(`[Pharmacy] GL sync gagal untuk mutasi ${mutationId}:`, (glErr as Error).message);
             }
          }
+
+         // Pastikan valuasi Buku Besar Persediaan 100% sinkron dengan fisik setelah dispensing
+         await syncClinicInventoryValuationToGL(clinicId, {
+            tx,
+            reason: `Penyerahan Obat Resep ${prescription.prescriptionNo}`,
+         });
 
          // Mark prescription as dispensed
          await tx.prescription.update({
@@ -364,32 +472,31 @@ export const updateDispenseStatus = async (req: Request, res: Response) => {
             }
          })
       }, { maxWait: 60000, timeout: 60000 })
-      return res.json({ message: 'Resep berhasil di-dispense dan stok obat telah dikurangi.' })
+      return res.json({ message: 'Resep berhasil di-dispense, stok obat telah dikurangi, dan jurnal HPP tercatat.' })
     }
 
     // --- RESERVATION LOGIC FOR STATUS TRANSITIONS ---
     const clinicId = prescription.medicalRecord?.clinicId;
     if (clinicId) {
-      // 1. Transition to 'preparing' -> Reserve Stock
-      if (status === 'preparing' && prescription.dispenseStatus === 'pending') {
+      // 1. Transition FROM 'pending' TO 'preparing' or 'ready' -> Reserve Stock
+      if (['preparing', 'ready'].includes(status) && prescription.dispenseStatus === 'pending') {
          await prisma.$transaction(async (tx) => {
             for (const item of prescription.items) {
-               const isExternal = item.instructions?.includes('(Apotek Luar)') || 
-                                  item.instructions?.includes('[Eksternal]') ||
-                                  item.instructions?.includes('Apotek Luar') ||
-                                  item.instructions?.includes('Eksternal');
-               if (isExternal) continue;
-
-               if (item.isRacikan) {
-                  for (const comp of (item as any).components) {
-                     if (comp.medicine) {
-                        const product = await tx.product.findFirst({ where: { masterProduct: { medicineId: comp.medicine.id }, clinicId } });
-                        if (product) await InventoryService.reserveStock(tx, product.id, clinicId, comp.quantity, pharmacistId, prescription.prescriptionNo);
-                     }
+               if (isExternalPrescriptionItem(item)) continue;
+               const targets = await resolvePrescriptionItemStockTargets(tx, item, clinicId, 'RESERVE');
+               for (const target of targets) {
+                  if (!target.product) {
+                     throw new Error(`Produk untuk obat ${target.medicineName} tidak ditemukan di inventaris klinik ini.`);
                   }
-               } else if (item.medicine) {
-                  const product = await tx.product.findFirst({ where: { masterProduct: { medicineId: item.medicine.id }, clinicId } });
-                  if (product) await InventoryService.reserveStock(tx, product.id, clinicId, item.quantity as number, pharmacistId, prescription.prescriptionNo);
+                  await InventoryService.reserveStock(
+                     tx,
+                     target.product.id,
+                     clinicId,
+                     target.quantity,
+                     pharmacistId || 'SYSTEM',
+                     prescription.prescriptionNo,
+                     `Reservasi stok Resep ${prescription.prescriptionNo}`
+                  );
                }
             }
          });
@@ -399,22 +506,20 @@ export const updateDispenseStatus = async (req: Request, res: Response) => {
       if (status === 'pending' && ['preparing', 'ready'].includes(prescription.dispenseStatus)) {
           await prisma.$transaction(async (tx) => {
             for (const item of prescription.items) {
-               const isExternal = item.instructions?.includes('(Apotek Luar)') || 
-                                  item.instructions?.includes('[Eksternal]') ||
-                                  item.instructions?.includes('Apotek Luar') ||
-                                  item.instructions?.includes('Eksternal');
-               if (isExternal) continue;
-
-               if (item.isRacikan) {
-                  for (const comp of (item as any).components) {
-                     if (comp.medicine) {
-                        const product = await tx.product.findFirst({ where: { masterProduct: { medicineId: comp.medicine.id }, clinicId } });
-                        if (product) await InventoryService.unreserveStock(tx, product.id, clinicId, comp.quantity, pharmacistId, prescription.prescriptionNo);
-                     }
+               if (isExternalPrescriptionItem(item)) continue;
+               const targets = await resolvePrescriptionItemStockTargets(tx, item, clinicId, 'UNRESERVE');
+               for (const target of targets) {
+                  if (target.product) {
+                     await InventoryService.unreserveStock(
+                        tx,
+                        target.product.id,
+                        clinicId,
+                        target.quantity,
+                        pharmacistId || 'SYSTEM',
+                        prescription.prescriptionNo,
+                        `Pelepasan reservasi Resep ${prescription.prescriptionNo}`
+                     );
                   }
-               } else if (item.medicine) {
-                  const product = await tx.product.findFirst({ where: { masterProduct: { medicineId: item.medicine.id }, clinicId } });
-                  if (product) await InventoryService.unreserveStock(tx, product.id, clinicId, item.quantity as number, pharmacistId, prescription.prescriptionNo);
                }
             }
          });
@@ -479,24 +584,12 @@ export const updatePrescriptionItems = async (req: Request, res: Response) => {
       // 1. If currently reserved (preparing/ready), unreserve OLD items first
       if (['preparing', 'ready'].includes(prescription.dispenseStatus) && clinicId) {
         for (const item of prescription.items) {
-           const isExternal = item.instructions?.includes('(Apotek Luar)') || 
-                              item.instructions?.includes('[Eksternal]') ||
-                              item.instructions?.includes('Apotek Luar') ||
-                              item.instructions?.includes('Eksternal');
-           if (isExternal) continue;
-
-           if (item.isRacikan) {
-              for (const comp of item.components) {
-                 const product = await tx.product.findFirst({ 
-                   where: { masterProduct: { medicineId: comp.medicineId }, clinicId } 
-                 });
-                 if (product) await InventoryService.unreserveStock(tx, product.id, clinicId, comp.quantity, userId, prescription.prescriptionNo);
+           if (isExternalPrescriptionItem(item)) continue;
+           const targets = await resolvePrescriptionItemStockTargets(tx, item, clinicId, 'UNRESERVE');
+           for (const target of targets) {
+              if (target.product) {
+                 await InventoryService.unreserveStock(tx, target.product.id, clinicId, target.quantity, userId, prescription.prescriptionNo);
               }
-           } else if (item.medicineId) {
-              const product = await tx.product.findFirst({ 
-                where: { masterProduct: { medicineId: item.medicineId }, clinicId } 
-              });
-              if (product) await InventoryService.unreserveStock(tx, product.id, clinicId, item.quantity, userId, prescription.prescriptionNo);
            }
         }
       }
@@ -504,24 +597,26 @@ export const updatePrescriptionItems = async (req: Request, res: Response) => {
       // 2. Delete all existing items
       await tx.prescriptionItem.deleteMany({ where: { prescriptionId: id } });
 
-      // 3. Create NEW items
+      // 3. Create NEW items & validate stock
       for (const newItem of items) {
         const createdItem = await tx.prescriptionItem.create({
           data: {
             prescriptionId: id,
-            isRacikan: newItem.isRacikan,
-            racikanName: newItem.racikanName,
+            isRacikan: !!newItem.isRacikan,
+            racikanName: newItem.racikanName || null,
             formulaId: newItem.formulaId || null,
-            medicineId: newItem.medicineId,
-            quantity: newItem.quantity,
-            dosage: newItem.dosage,
-            frequency: newItem.frequency,
-            duration: newItem.duration,
-            instructions: newItem.instructions,
-            components: newItem.isRacikan ? {
+            medicineId: newItem.medicineId || null,
+            quantity: Number(newItem.quantity) || 1,
+            dosage: newItem.dosage || '-',
+            frequency: newItem.frequency || '-',
+            duration: newItem.duration || '-',
+            instructions: newItem.instructions || null,
+            isExternal: isExternalPrescriptionItem(newItem),
+            tuslahPrice: Number(newItem.tuslahPrice) || 0,
+            components: newItem.isRacikan && Array.isArray(newItem.components) ? {
               create: newItem.components.map((c: any) => ({
                 medicineId: c.medicineId,
-                quantity: c.quantity,
+                quantity: Number(c.quantity) || 0,
                 unit: c.unit || null,
               }))
             } : undefined
@@ -529,39 +624,37 @@ export const updatePrescriptionItems = async (req: Request, res: Response) => {
           include: { components: true }
         });
 
-        // 4. If currently reserved, reserve NEW items
-        if (['preparing', 'ready'].includes(prescription.dispenseStatus) && clinicId) {
-           const isExternal = createdItem.instructions?.includes('(Apotek Luar)') || 
-                              createdItem.instructions?.includes('[Eksternal]') ||
-                              createdItem.instructions?.includes('Apotek Luar') ||
-                              createdItem.instructions?.includes('Eksternal');
-           if (isExternal) {
-             continue;
-           }
-
-           if (createdItem.isRacikan) {
-              for (const comp of createdItem.components) {
-                 const product = await tx.product.findFirst({ 
-                   where: { masterProduct: { medicineId: comp.medicineId }, clinicId } 
-                 });
-                 if (product) await InventoryService.reserveStock(tx, product.id, clinicId, comp.quantity, userId, prescription.prescriptionNo);
+        // 4. Validate available stock & reserve if currently in preparing/ready
+        if (clinicId && !isExternalPrescriptionItem(createdItem)) {
+           const targets = await resolvePrescriptionItemStockTargets(tx, createdItem, clinicId, 'RESERVE');
+           for (const target of targets) {
+              if (!target.product) {
+                 throw new Error(`Produk untuk obat ${target.medicineName} tidak ditemukan di inventaris klinik ini.`);
               }
-           } else if (createdItem.medicineId) {
-              const product = await tx.product.findFirst({ 
-                where: { masterProduct: { medicineId: createdItem.medicineId }, clinicId } 
-              });
-              if (product) await InventoryService.reserveStock(tx, product.id, clinicId, createdItem.quantity, userId, prescription.prescriptionNo);
+              if (['preparing', 'ready'].includes(prescription.dispenseStatus)) {
+                 await InventoryService.reserveStock(tx, target.product.id, clinicId, target.quantity, userId, prescription.prescriptionNo);
+              } else {
+                 const avail = await InventoryService.getAvailableStock(target.product.id, clinicId, tx);
+                 if (avail.totalAvailable < target.quantity) {
+                    throw new Error(`Stok ${target.product.productName} tidak mencukupi (Tersedia: ${avail.totalAvailable}, Dibutuhkan: ${target.quantity}).`);
+                 }
+              }
            }
         }
-        }
+      }
 
       // 5. SYNC WITH INVOICE (If exists and unpaid)
       if (invoice) {
         // 5.1 Resolve "Obat-obatan" Service
         let obatService = await tx.service.findFirst({
           where: { 
-            serviceName: { contains: 'Obat', mode: 'insensitive' },
-            OR: [ { clinicId: clinicId }, { clinic: { isMain: true } } ]
+            OR: [
+              { serviceCode: 'MED-GEN' },
+              { serviceName: { contains: 'Obat', mode: 'insensitive' } }
+            ],
+            AND: {
+              OR: [ { clinicId: clinicId }, { clinic: { isMain: true } } ]
+            }
           }
         });
         
@@ -577,69 +670,143 @@ export const updatePrescriptionItems = async (req: Request, res: Response) => {
           });
         }
 
+        // Remove old medicine & tuslah items from invoice
+        const medAndTuslahServices = await tx.service.findMany({
+          where: {
+            OR: [
+              { serviceCode: { in: ['MED-GEN', 'TUSLAH-GEN'] } },
+              { serviceName: { contains: 'Obat', mode: 'insensitive' } },
+              { serviceName: { contains: 'Tuslah', mode: 'insensitive' } },
+              { serviceName: { contains: 'Jasa Racik', mode: 'insensitive' } }
+            ],
+            AND: {
+              OR: [{ clinicId: clinicId }, { clinic: { isMain: true } }]
+            }
+          }
+        });
+
+        if (medAndTuslahServices.length > 0) {
+          await tx.invoiceItem.deleteMany({
+            where: {
+              invoiceId: invoice.id,
+              serviceId: { in: medAndTuslahServices.map(s => s.id) }
+            }
+          });
+        }
+
         if (obatService) {
-            // 5.2 Remove old medicine items from invoice
-            await tx.invoiceItem.deleteMany({
-                where: { invoiceId: invoice.id, serviceId: obatService.id }
-            });
-
-            // 5.3 Add newly adjusted medicines
-            let additionalTotal = 0;
             for (const newItem of items) {
-                const isExternal = newItem.isExternal || 
-                                   newItem.instructions?.includes('(Apotek Luar)') || 
-                                   newItem.instructions?.includes('[Eksternal]') ||
-                                   newItem.instructions?.includes('Apotek Luar') ||
-                                   newItem.instructions?.includes('Eksternal');
-                if (isExternal) continue;
+                if (isExternalPrescriptionItem(newItem)) continue;
 
-                let itemName = newItem.isRacikan ? newItem.racikanName : 'Obat';
-                let itemPrice = 0;
+                const parentQty = Math.max(1, Number(newItem.quantity) || 1);
 
                 if (!newItem.isRacikan && newItem.medicineId && clinicId) {
                     const product = await tx.product.findFirst({
-                        where: { clinicId, masterProduct: { medicineId: newItem.medicineId } }
+                        where: { clinicId, masterProduct: { medicineId: newItem.medicineId } },
+                        include: {
+                          branchPrices: { where: { branchId: clinicId } },
+                          masterProduct: true,
+                        }
                     });
                     if (product) {
-                        itemName = `${product.productName} (${newItem.dosage})`;
-                        itemPrice = product.sellingPrice || 0;
-                    }
-                } else if (newItem.isRacikan) {
-                    // Simple logic for racikan pricing (sum of components or fixed)
-                    // For now, let's try to calculate from components if prices exist
-                    for (const comp of newItem.components) {
-                        const compProd = await tx.product.findFirst({
-                            where: { clinicId, masterProduct: { medicineId: comp.medicineId } }
+                        const itemName = `${product.productName} (${newItem.dosage || '-'})`;
+                        const itemPrice = resolveStockSellingPrice({ branchId: clinicId, product });
+                        const subtotal = roundCurrency(itemPrice * parentQty);
+                        await tx.invoiceItem.create({
+                            data: {
+                                invoiceId: invoice.id,
+                                serviceId: obatService.id,
+                                description: itemName,
+                                quantity: parentQty,
+                                price: itemPrice,
+                                subtotal
+                            }
                         });
-                        if (compProd) itemPrice += (compProd.sellingPrice || 0) * comp.quantity;
+                    }
+                } else if (newItem.isRacikan && clinicId) {
+                    let pricePerRacik = 0;
+                    for (const comp of (newItem.components || [])) {
+                        const compProd = await tx.product.findFirst({
+                            where: { clinicId, masterProduct: { medicineId: comp.medicineId } },
+                            include: {
+                              branchPrices: { where: { branchId: clinicId } },
+                              masterProduct: true,
+                            }
+                        });
+                        if (compProd) {
+                            const sellPrice = resolveStockSellingPrice({ branchId: clinicId, product: compProd });
+                            pricePerRacik += sellPrice * (Number(comp.quantity) || 0);
+                        }
+                    }
+
+                    const medicineSubtotal = roundCurrency(pricePerRacik * parentQty);
+                    await tx.invoiceItem.create({
+                        data: {
+                            invoiceId: invoice.id,
+                            serviceId: obatService.id,
+                            description: `${newItem.racikanName || 'Obat Racikan'} (Racikan)`,
+                            quantity: parentQty,
+                            price: roundCurrency(pricePerRacik),
+                            subtotal: medicineSubtotal
+                        }
+                    });
+
+                    let tuslah = Number(newItem.tuslahPrice) || 0;
+                    if (tuslah === 0 && newItem.formulaId) {
+                        const formula = await tx.compoundFormula.findUnique({
+                            where: { id: newItem.formulaId },
+                            select: { tuslahPrice: true }
+                        });
+                        if (formula) tuslah = formula.tuslahPrice || 0;
+                    }
+
+                    if (tuslah > 0) {
+                        let tuslahService = await tx.service.findFirst({
+                            where: {
+                                OR: [
+                                    { serviceCode: 'TUSLAH-GEN' },
+                                    { serviceName: { contains: 'Tuslah', mode: 'insensitive' } },
+                                    { serviceName: { contains: 'Jasa Racik', mode: 'insensitive' } }
+                                ],
+                                AND: {
+                                    OR: [{ clinicId }, { clinic: { isMain: true } }]
+                                }
+                            }
+                        });
+                        if (!tuslahService) {
+                            tuslahService = await tx.service.create({
+                                data: {
+                                    serviceCode: 'TUSLAH-GEN',
+                                    serviceName: 'Biaya Racik Obat (Tuslah)',
+                                    price: 0,
+                                    isActive: true,
+                                    clinicId
+                                }
+                            });
+                        }
+                        await tx.invoiceItem.create({
+                            data: {
+                                invoiceId: invoice.id,
+                                serviceId: tuslahService.id,
+                                description: `Biaya Racik Obat (Tuslah) - ${newItem.racikanName || 'Obat Racikan'}`,
+                                quantity: 1,
+                                price: roundCurrency(tuslah),
+                                subtotal: roundCurrency(tuslah)
+                            }
+                        });
                     }
                 }
-
-                const subtotal = newItem.isRacikan ? itemPrice : itemPrice * (newItem.quantity || 1);
-                const pricePerUnit = newItem.isRacikan && newItem.quantity > 0 ? itemPrice / newItem.quantity : itemPrice;
-                await tx.invoiceItem.create({
-                    data: {
-                        invoiceId: invoice.id,
-                        serviceId: obatService.id,
-                        description: itemName,
-                        quantity: newItem.quantity,
-                        price: pricePerUnit,
-                        subtotal
-                    }
-                });
-                additionalTotal += subtotal;
             }
 
             // 5.4 Recalculate Invoice Totals
-            // We need to fetch all current items (Services + new Medicines)
             const allItems = await tx.invoiceItem.findMany({ where: { invoiceId: invoice.id } });
-            const newSubtotal = allItems.reduce((sum, item) => sum + item.subtotal, 0);
+            const newSubtotal = roundCurrency(allItems.reduce((sum, item) => sum + item.subtotal, 0));
             
             await tx.invoice.update({
                 where: { id: invoice.id },
                 data: {
                     subtotal: newSubtotal,
-                    total: newSubtotal // Assuming no tax/discount complexity for now
+                    total: Math.max(0, roundCurrency(newSubtotal - (invoice.discount || 0) + (invoice.tax || 0)))
                 }
             });
         }

@@ -1,6 +1,8 @@
 import { Request, Response } from 'express';
 import { prisma } from '../lib/prisma';
 import { InventoryService } from '../services/inventory.service';
+import { syncInventoryToLedger } from '../services/inventoryLedger.service';
+import { resolveStockUnitCost, resolveStockSellingPrice } from '../utils/inventoryValuation';
 
 /**
  * Request stock from another branch
@@ -84,6 +86,17 @@ export const shipTransfer = async (req: Request, res: Response) => {
         notes: `Transfer Out to Branch ${transfer.destBranchId}`,
       });
 
+      // 1.5 Sync mutasi keluar ke General Ledger cabang asal
+      for (const pick of picks) {
+        if ((pick as any).mutationId) {
+          try {
+            await syncInventoryToLedger((pick as any).mutationId, { tx, idempotent: true });
+          } catch (glErr) {
+            console.error(`[Transfer Ship] GL sync gagal untuk mutasi ${(pick as any).mutationId}:`, (glErr as Error).message);
+          }
+        }
+      }
+
       // 2. Update status to IN_TRANSIT
       // We'll use the FIRST batch picked as the primary batch for simplicity or record all in metadata
       const updated = await tx.interBranchTransfer.update({
@@ -115,10 +128,28 @@ export const receiveTransfer = async (req: Request, res: Response) => {
 
     const transfer = await prisma.interBranchTransfer.findUnique({
       where: { id },
-      include: { batch: true }
+      include: {
+        batch: true,
+        product: {
+          include: {
+            branchPrices: true,
+            masterProduct: true,
+          },
+        },
+      },
     });
 
     if (!transfer || !transfer.batch) return res.status(404).json({ message: 'Transfer/Batch record not found' });
+
+    const resolvedUnitCost = resolveStockUnitCost({
+      branchId: transfer.sourceBranchId,
+      batch: transfer.batch,
+      product: transfer.product,
+    });
+    const resolvedSellingPrice = resolveStockSellingPrice({
+      branchId: transfer.destBranchId,
+      product: transfer.product,
+    });
 
     await prisma.$transaction(async (tx) => {
       // 1. Logic: Create destination batch with same Number/Expiry
@@ -130,13 +161,16 @@ export const receiveTransfer = async (req: Request, res: Response) => {
             batchNumber: transfer.batch!.batchNumber,
           },
         },
-        update: { currentQty: { increment: transfer.quantity } },
+        update: {
+          currentQty: { increment: transfer.quantity },
+          ...(resolvedUnitCost > 0 ? { purchasePrice: resolvedUnitCost } : {}),
+        },
         create: {
           branchId: transfer.destBranchId,
           productId: transfer.productId,
           batchNumber: transfer.batch!.batchNumber,
           expiryDate: transfer.batch!.expiryDate,
-          purchasePrice: transfer.batch!.purchasePrice,
+          purchasePrice: resolvedUnitCost,
           initialQty: transfer.quantity,
           currentQty: transfer.quantity,
         },
@@ -151,29 +185,44 @@ export const receiveTransfer = async (req: Request, res: Response) => {
             batchId: destBatch.id,
           },
         },
-        update: { onHandQty: { increment: transfer.quantity } },
+        update: {
+          onHandQty: { increment: transfer.quantity },
+          ...(resolvedUnitCost > 0 ? { unitCost: resolvedUnitCost } : {}),
+          ...(resolvedSellingPrice > 0 ? { sellingPrice: resolvedSellingPrice } : {}),
+        },
         create: {
           branchId: transfer.destBranchId,
           productId: transfer.productId,
           batchId: destBatch.id,
           onHandQty: transfer.quantity,
+          unitCost: resolvedUnitCost,
+          sellingPrice: resolvedSellingPrice,
         },
       });
 
       // 3. Mutation IN
-      await tx.inventoryMutation.create({
+      const inMutation = await tx.inventoryMutation.create({
         data: {
           branchId: transfer.destBranchId,
           productId: transfer.productId,
           batchId: destBatch.id,
           type: 'IN',
           quantity: transfer.quantity,
+          unitCost: resolvedUnitCost,
+          sellingPrice: resolvedSellingPrice,
           referenceType: 'INTER_BRANCH_TRANSFER',
           referenceId: id,
           notes: `Transfer Received from Branch ${transfer.sourceBranchId}`,
           userId,
         },
       });
+
+      // 3.5 Sync mutasi masuk ke General Ledger cabang tujuan
+      try {
+        await syncInventoryToLedger(inMutation.id, { tx, idempotent: true });
+      } catch (glErr) {
+        console.error(`[Transfer Receive] GL sync gagal untuk mutasi ${inMutation.id}:`, (glErr as Error).message);
+      }
 
       // 4. Synchronize total quantity
       await InventoryService.syncProductQuantity(tx, transfer.productId, transfer.destBranchId);

@@ -12,6 +12,7 @@ import { useAuthStore } from '@/lib/store/useAuthStore'
 import toast from 'react-hot-toast'
 import { format } from 'date-fns'
 import { id as localeID } from 'date-fns/locale'
+import * as XLSX from 'xlsx'
 
 interface Mutation {
   id: string
@@ -92,6 +93,40 @@ export default function StockMutationPage() {
     fetchMutations()
   }, [fetchMutations])
 
+  const handleExportExcel = () => {
+    if (mutations.length === 0) {
+      toast.error('Tidak ada data mutasi untuk diekspor')
+      return
+    }
+    const rows = mutations.map((m) => {
+      const isNegative = m.type === 'OUT' || m.quantity < 0
+      const signedQty = isNegative ? -Math.abs(m.quantity) : Math.abs(m.quantity)
+      const cost = m.unitCost || m.batch?.purchasePrice || 0
+      return {
+        'Waktu Transaksi': format(new Date(m.createdAt), 'dd/MM/yyyy HH:mm', { locale: localeID }),
+        'Kode Produk': m.product?.productCode || '-',
+        'Nama Produk': m.product?.productName || '-',
+        'No. Batch': m.batch?.batchNumber || 'Tanpa Batch',
+        'Jenis Mutasi': m.type,
+        'Kuantitas': signedQty,
+        ...(hidePrices
+          ? {}
+          : {
+              'Harga Beli Satuan (Rp)': cost,
+              'Harga Jual Satuan (Rp)': m.sellingPrice || 0,
+              'Total Nilai Mutasi (Rp)': Math.round(Math.abs(m.quantity) * cost),
+            }),
+        'Referensi': m.referenceType || 'MANUAL',
+        'Keterangan': m.notes || '-',
+      }
+    })
+    const ws = XLSX.utils.json_to_sheet(rows)
+    const wb = XLSX.utils.book_new()
+    XLSX.utils.book_append_sheet(wb, ws, 'Kartu Stok Mutasi')
+    XLSX.writeFile(wb, `Kartu_Stok_Mutasi_${format(new Date(), 'yyyyMMdd_HHmm')}.xlsx`)
+    toast.success('Kartu Stok Mutasi berhasil diekspor ke Excel!')
+  }
+
   const getTypeIcon = (type: string) => {
     switch (type) {
       case 'IN': return <ArrowUpCircle className="w-5 h-5 text-green-500" />
@@ -131,7 +166,10 @@ export default function StockMutationPage() {
         </div>
 
         <div className="flex gap-3 relative z-10 w-full md:w-auto">
-          <button className="flex-1 md:flex-none flex items-center justify-center gap-2 p-3.5 px-6 bg-white/10 hover:bg-white/20 text-white border border-white/10 backdrop-blur-xl rounded-xl shadow-lg transition-all font-bold text-sm">
+          <button
+            onClick={handleExportExcel}
+            className="flex-1 md:flex-none flex items-center justify-center gap-2 p-3.5 px-6 bg-white/10 hover:bg-white/20 text-white border border-white/10 backdrop-blur-xl rounded-xl shadow-lg transition-all font-bold text-sm"
+          >
              <Download className="w-4 h-4" />
              Export Excel
           </button>
@@ -263,9 +301,15 @@ export default function StockMutationPage() {
                        </div>
                     </div>
                     <div className="col-span-2 text-center">
-                       <span className={`inline-flex items-center justify-center min-w-[3rem] px-3 py-1.5 rounded-xl text-sm font-black border ${m.quantity > 0 ? 'bg-green-50 text-green-700 border-green-200' : 'bg-rose-50 text-rose-700 border-rose-200'}`}>
-                          {m.quantity > 0 ? `+${Number(m.quantity).toLocaleString('id-ID', { maximumFractionDigits: 2 })}` : Number(m.quantity).toLocaleString('id-ID', { maximumFractionDigits: 2 })} <span className="text-[10px] ml-1 opacity-60">pcs</span>
-                       </span>
+                       {(() => {
+                         const isOut = m.type === 'OUT' || m.quantity < 0
+                         const absQty = Math.abs(Number(m.quantity)).toLocaleString('id-ID', { maximumFractionDigits: 2 })
+                         return (
+                           <span className={`inline-flex items-center justify-center min-w-[3rem] px-3 py-1.5 rounded-xl text-sm font-black border ${!isOut ? 'bg-green-50 text-green-700 border-green-200' : 'bg-rose-50 text-rose-700 border-rose-200'}`}>
+                             {isOut ? `-${absQty}` : `+${absQty}`} <span className="text-[10px] ml-1 opacity-60">pcs</span>
+                           </span>
+                         )
+                       })()}
                     </div>
                     <div className="col-span-2 flex flex-col items-end justify-center gap-1.5">
                        {hidePrices ? (
@@ -317,9 +361,15 @@ export default function StockMutationPage() {
                     <div className="grid grid-cols-2 gap-3 mb-4">
                        <div className="p-3 bg-gray-50/80 border border-gray-100 rounded-2xl">
                           <p className="text-[9px] font-black text-gray-400 uppercase tracking-widest mb-1.5">Perubahan Stok</p>
-                          <p className={`text-xl font-black ${m.quantity > 0 ? 'text-green-600' : 'text-rose-600'}`}>
-                             {m.quantity > 0 ? `+${Number(m.quantity).toLocaleString('id-ID', { maximumFractionDigits: 2 })}` : Number(m.quantity).toLocaleString('id-ID', { maximumFractionDigits: 2 })} <span className="text-[10px] font-bold text-gray-400 ml-1">Pcs</span>
-                          </p>
+                          {(() => {
+                            const isOut = m.type === 'OUT' || m.quantity < 0
+                            const absQty = Math.abs(Number(m.quantity)).toLocaleString('id-ID', { maximumFractionDigits: 2 })
+                            return (
+                              <p className={`text-xl font-black ${!isOut ? 'text-green-600' : 'text-rose-600'}`}>
+                                {isOut ? `-${absQty}` : `+${absQty}`} <span className="text-[10px] font-bold text-gray-400 ml-1">Pcs</span>
+                              </p>
+                            )
+                          })()}
                        </div>
                        <div className="p-3 bg-gray-50/80 border border-gray-100 rounded-2xl flex flex-col justify-center gap-1.5">
                           {hidePrices ? (

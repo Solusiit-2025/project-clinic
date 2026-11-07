@@ -2,6 +2,7 @@ import { Request, Response } from 'express'
 import { prisma } from '../lib/prisma'
 import { getPaginationOptions, PaginatedResult } from '../utils/pagination'
 import { parseLocalDate } from '../utils/date'
+import { roundCurrency } from '../utils/currency'
 
 /**
  * Get all invoices with filtering (Paginated)
@@ -515,8 +516,62 @@ export const postInvoice = async (req: Request, res: Response) => {
           ? 'Bagian Jasa Dokter (Profit Sharing)'
           : 'Beban Jasa Medik Dokter'
 
-        const b2bAmount = invoice.corporateCoverageAmount || 0
-        const personalAmount = invoice.personalAmount ?? (invoice.total - b2bAmount)
+        const totalGrossRevenue = roundCurrency(
+          Array.from(revenueMap.values()).reduce((sum, d) => sum + d.amount, 0)
+        )
+        const defaultRevCoa = await getSysAcc('SERVICE_REVENUE') || await getCoaByCode('4-1101')
+        if (totalGrossRevenue === 0 && (invoice.subtotal || 0) > 0 && defaultRevCoa) {
+          revenueMap.set(defaultRevCoa.id, {
+            amount: roundCurrency(invoice.subtotal),
+            coaName: defaultRevCoa.name,
+          })
+        }
+
+        const effectiveGrossRevenue = roundCurrency(
+          Array.from(revenueMap.values()).reduce((sum, d) => sum + d.amount, 0)
+        )
+        const discountVal = roundCurrency(invoice.discount || 0)
+        const netReceivable = roundCurrency(effectiveGrossRevenue - discountVal)
+        const b2bAmount = roundCurrency(
+          Math.min(Math.max(0, netReceivable), Math.max(0, invoice.corporateCoverageAmount || 0))
+        )
+        const personalAmount = roundCurrency(Math.max(0, netReceivable - b2bAmount))
+        const roundedDoctorFees = roundCurrency(totalDoctorFees)
+        const canPostDoctorFee = Boolean(
+          roundedDoctorFees > 0 && doctorShareAccount?.id && doctorPayableAccount?.id
+        )
+
+        const journalDetails = [
+          ...(b2bAmount > 0 ? [
+            { coaId: arB2bAccount?.id || arAccount.id, debit: b2bAmount, credit: 0, description: `Piutang Corporate B2B - Inv ${invoice.invoiceNo}` }
+          ] : []),
+          ...(personalAmount > 0 ? [
+            { coaId: arAccount.id, debit: personalAmount, credit: 0, description: `Piutang Pasien Umum - Inv ${invoice.invoiceNo}` }
+          ] : []),
+          ...(discountVal > 0 ? [
+            { coaId: discountAccount?.id || arAccount.id, debit: discountVal, credit: 0, description: `Potongan Harga - Inv ${invoice.invoiceNo}` }
+          ] : []),
+          ...(discountVal < 0 ? [
+            { coaId: otherRevenueAccount?.id || arAccount.id, debit: 0, credit: Math.abs(discountVal), description: `Pembulatan (Pendapatan Lain) - Inv ${invoice.invoiceNo}` }
+          ] : []),
+          ...Array.from(revenueMap.entries()).map(([coaId, data]) => ({
+            coaId, debit: 0, credit: roundCurrency(data.amount), description: `Pendapatan ${data.coaName} - Inv ${invoice.invoiceNo}`
+          })),
+          ...(canPostDoctorFee ? [
+            {
+              coaId: doctorShareAccount!.id,
+              debit: roundedDoctorFees,
+              credit: 0,
+              description: `${doctorFeeDesc} - Inv ${invoice.invoiceNo}`
+            },
+            {
+              coaId: doctorPayableAccount!.id,
+              debit: 0,
+              credit: roundedDoctorFees,
+              description: `Hutang Jasa Medik Dokter - Inv ${invoice.invoiceNo}`
+            }
+          ] : [])
+        ].filter(d => d.coaId !== '')
 
         await tx.journalEntry.create({
           data: {
@@ -526,39 +581,7 @@ export const postInvoice = async (req: Request, res: Response) => {
             entryType: 'SYSTEM',
             clinicId: targetClinicId,
             details: {
-              create: [
-                ...(b2bAmount > 0 ? [
-                  { coaId: arB2bAccount?.id || arAccount.id, debit: b2bAmount, credit: 0, description: `Piutang Corporate B2B - Inv ${invoice.invoiceNo}` }
-                ] : []),
-                ...(personalAmount > 0 ? [
-                  { coaId: arAccount.id, debit: personalAmount, credit: 0, description: `Piutang Pasien Umum - Inv ${invoice.invoiceNo}` }
-                ] : []),
-                ...(invoice.discount > 0 ? [
-                  { coaId: discountAccount?.id || arAccount.id, debit: invoice.discount, credit: 0, description: `Potongan Harga - Inv ${invoice.invoiceNo}` }
-                ] : []),
-                ...(invoice.discount < 0 ? [
-                  { coaId: otherRevenueAccount?.id || arAccount.id, debit: 0, credit: Math.abs(invoice.discount), description: `Pembulatan (Pendapatan Lain) - Inv ${invoice.invoiceNo}` }
-                ] : []),
-                ...Array.from(revenueMap.entries()).map(([coaId, data]) => ({
-                  coaId, debit: 0, credit: data.amount, description: `Pendapatan ${data.coaName} - Inv ${invoice.invoiceNo}`
-                })),
-                ...(totalDoctorFees > 0 ? [
-                  {
-                    coaId: doctorShareAccount?.id || '',
-                    debit: totalDoctorFees,
-                    credit: 0,
-                    description: `${doctorFeeDesc} - Inv ${invoice.invoiceNo}`
-                  }
-                ] : []),
-                ...(totalDoctorFees > 0 ? [
-                  {
-                    coaId: doctorPayableAccount?.id || '',
-                    debit: 0,
-                    credit: totalDoctorFees,
-                    description: `Hutang Jasa Medik Dokter - Inv ${invoice.invoiceNo}`
-                  }
-                ] : [])
-              ].filter(d => d.coaId !== '') // Filter out empty COAs
+              create: journalDetails
             }
           }
         })
@@ -1059,8 +1082,8 @@ export const getCashTransfers = async (req: Request, res: Response) => {
       } : {}),
       ...(startDate || endDate ? {
         date: {
-          ...(startDate ? { gte: new Date(String(startDate)) } : {}),
-          ...(endDate ? { lte: new Date(String(endDate)) } : {}),
+          ...(startDate ? { gte: parseLocalDate(String(startDate), false) } : {}),
+          ...(endDate ? { lte: parseLocalDate(String(endDate), true) } : {}),
         }
       } : {}),
     }

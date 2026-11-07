@@ -22,6 +22,8 @@ interface Stock {
   onHandQty: number
   reservedQty: number
   minStockAlert: number
+  unitCost?: number
+  totalValue?: number
   product: {
     productName: string
     productCode: string
@@ -93,7 +95,8 @@ export default function InventoryDashboard() {
           branchId: activeClinicId,
           page,
           limit: 10,
-          search: debouncedSearch
+          search: debouncedSearch,
+          category: filterType
         }
       })
       
@@ -118,26 +121,21 @@ export default function InventoryDashboard() {
 
   useEffect(() => {
     fetchStocks()
-  }, [activeClinicId, page, debouncedSearch])
+  }, [activeClinicId, page, debouncedSearch, filterType])
 
-  // Reset to page 1 on search
+  // Reset to page 1 on search or filter change
   useEffect(() => {
     setPage(1)
-  }, [debouncedSearch])
+  }, [debouncedSearch, filterType])
 
   const lowStockItems = stocks.filter(s => (s.onHandQty || 0) <= (s.minStockAlert || 0))
   const totalAssetValue = meta?.totalAssetValue ?? stocks.reduce((sum, s) => {
-    const price = s.batch?.purchasePrice || s.product?.purchasePrice || 0;
+    if (typeof s.totalValue === 'number') return sum + s.totalValue;
+    const price = s.unitCost || s.batch?.purchasePrice || s.product?.purchasePrice || 0;
     return sum + ((s.onHandQty || 0) * price);
   }, 0)
 
-  // Client-side category filtering (The API currently doesn't filter by medicine/asset type)
-  const filteredStocks = stocks.filter(s => {
-    if (filterType === 'all') return true
-    if (filterType === 'medicine') return s.product.isMedicine
-    if (filterType === 'asset') return !s.product.isMedicine
-    return true
-  })
+  const filteredStocks = stocks
 
   return (
     <div className="p-3 md:p-6 lg:p-8 max-w-[1600px] mx-auto min-h-screen pb-32">
@@ -277,7 +275,8 @@ export default function InventoryDashboard() {
                 const reserved = formatQty(stock.reservedQty || 0);
                 const available = formatQty(onHand - reserved);
                 const isLow = onHand <= (stock.minStockAlert || 0);
-                const price = stock.batch?.purchasePrice || stock.product?.purchasePrice || 0;
+                const price = stock.unitCost || stock.batch?.purchasePrice || stock.product?.purchasePrice || 0;
+                const rowTotalValue = typeof stock.totalValue === 'number' ? stock.totalValue : Math.round(onHand * price);
 
                 return (
                   <motion.div
@@ -332,7 +331,7 @@ export default function InventoryDashboard() {
                       <div className="col-span-2 text-right font-black text-gray-900">
                         {hidePrices
                           ? <span className="tracking-[0.25em] text-gray-300">••••••••</span>
-                          : `Rp ${(onHand * price).toLocaleString('id-ID')}`}
+                          : `Rp ${rowTotalValue.toLocaleString('id-ID')}`}
                       </div>
                     </div>
 
@@ -392,7 +391,7 @@ export default function InventoryDashboard() {
                           <p className="text-[8px] font-black text-gray-400 uppercase tracking-widest leading-none mb-1 text-right">Harga Jual</p>
                           {hidePrices
                             ? <p className="text-xs font-black text-gray-300 tracking-[0.2em] text-right">••••••</p>
-                            : <p className="text-xs font-black text-emerald-600 text-right">Rp ${(stock.product?.sellingPrice || 0).toLocaleString('id-ID')}</p>}
+                            : <p className="text-xs font-black text-emerald-600 text-right">Rp {(stock.product?.sellingPrice || 0).toLocaleString('id-ID')}</p>}
                         </div>
                       </div>
 
@@ -401,7 +400,7 @@ export default function InventoryDashboard() {
                           <p className="text-[8px] font-black text-gray-400 uppercase tracking-widest leading-none mb-1">Total Nilai Stok</p>
                           {hidePrices
                             ? <p className="text-sm font-black text-gray-300 tracking-[0.3em] leading-none">••••••••</p>
-                            : <p className="text-sm font-black text-gray-900 leading-none">Rp {(onHand * price).toLocaleString('id-ID')}</p>}
+                            : <p className="text-sm font-black text-gray-900 leading-none">Rp {rowTotalValue.toLocaleString('id-ID')}</p>}
                         </div>
                         <div className="p-2 bg-gray-50 rounded-xl">
                           <History className="w-4 h-4 text-gray-400" />

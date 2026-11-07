@@ -7,6 +7,7 @@ import { ArrowLeft, CheckCircle, PackageCheck, AlertCircle, User, Activity, Cloc
 import { useAuthStore } from '@/lib/store/useAuthStore'
 import { motion, AnimatePresence } from 'framer-motion'
 import { format } from 'date-fns'
+import jsPDF from 'jspdf'
 
 export default function PharmacyDetailPage({ params }: { params: Promise<{ id: string }> }) {
   const resolvedParams = use(params)
@@ -44,31 +45,107 @@ export default function PharmacyDetailPage({ params }: { params: Promise<{ id: s
       const clinicId = prescription?.medicalRecord?.clinicId
       if (!clinicId) return
       const prodRes = await api.get('/inventory/products', { params: { branchId: clinicId } })
-      const branchProducts = prodRes.data
+      const branchProducts = Array.isArray(prodRes.data) ? prodRes.data : (prodRes.data?.data || [])
       const stockRes = await api.get('/inventory/stocks', { params: { branchId: clinicId, limit: 1000 } })
-      const resMap = new Map()
-      stockRes.data.forEach((s: any) => {
-        if (s.batchId === null) {
-           const mid = s.product?.masterProduct?.medicineId
-           if (mid) resMap.set(mid, (resMap.get(mid) || 0) + s.reservedQty)
+      const stockList = Array.isArray(stockRes.data) ? stockRes.data : (stockRes.data?.data || [])
+      const availMap = new Map<string, number>()
+      stockList.forEach((s: any) => {
+        const pid = s.product?.id || s.productId || s.id
+        if (pid) {
+          availMap.set(pid, Number(s.availableQty ?? s.quantity ?? s.onHandQty ?? 0))
         }
       })
       const enriched = branchProducts.map((p: any) => {
         const mid = p.masterProduct?.medicineId
-        const physical = p.quantity || 0
-        const reserved = resMap.get(mid) || 0
+        const avail = availMap.has(p.id) ? availMap.get(p.id)! : Math.max(0, Number(p.quantity || 0))
         return {
           id: mid,
           medicineName: p.productName,
           usedUnit: p.usedUnit || '',
           storageUnit: p.storageUnit || '',
           strength: p.strength || '',
-          availableStock: Math.max(0, physical - reserved),
+          availableStock: avail,
           sellingPrice: p.sellingPrice || 0
         }
       }).filter((m: any) => m.id)
       setAvailableMedicines(enriched.sort((a: any, b: any) => a.medicineName.localeCompare(b.medicineName)))
     } catch (e) { console.error('Gagal mengambil data obat') }
+  }
+
+  const handlePrintEtiket = () => {
+    if (!prescription) return
+    const internalItems = (prescription.items || []).filter((i: any) => {
+      return !(
+        i.isExternal ||
+        i.instructions?.includes('(Apotek Luar)') ||
+        i.instructions?.includes('[Eksternal]') ||
+        i.instructions?.includes('Apotek Luar') ||
+        i.instructions?.includes('Eksternal')
+      )
+    })
+
+    if (internalItems.length === 0) {
+      alert('Tidak ada obat klinik untuk dicetak etiketnya (semua item merupakan Apotek Luar).')
+      return
+    }
+
+    const doc = new jsPDF({
+      orientation: 'landscape',
+      unit: 'mm',
+      format: [80, 50], // Ukuran standar stiker etiket obat (8cm x 5cm)
+    })
+
+    const clinicName = prescription.medicalRecord?.clinic?.name || 'KLINIK UTAMA'
+    const rxDate = format(new Date(prescription.prescriptionDate || prescription.createdAt), 'dd/MM/yyyy')
+
+    internalItems.forEach((item: any, idx: number) => {
+      if (idx > 0) doc.addPage([80, 50], 'landscape')
+
+      doc.setFont('helvetica', 'bold')
+      doc.setFontSize(8)
+      doc.text(clinicName.toUpperCase(), 40, 6, { align: 'center' })
+
+      doc.setLineWidth(0.3)
+      doc.line(4, 8, 76, 8)
+
+      doc.setFont('helvetica', 'normal')
+      doc.setFontSize(6.5)
+      doc.text(`No: ${prescription.prescriptionNo}`, 4, 12)
+      doc.text(`Tgl: ${rxDate}`, 76, 12, { align: 'right' })
+
+      doc.setFont('helvetica', 'bold')
+      doc.setFontSize(7.5)
+      doc.text(
+        `Pasien: ${prescription.patient?.name || '-'} (${prescription.patient?.medicalRecordNo || '-'})`,
+        4,
+        16.5
+      )
+
+      const medName = item.isRacikan
+        ? `${item.racikanName || 'Obat Racikan'} (Racikan)`
+        : item.medicine?.medicineName || 'Obat'
+      const qtyText = `${item.quantity} ${item.usedUnit || item.unit || 'Unit'}`
+
+      doc.setFontSize(8.5)
+      doc.text(medName.slice(0, 32), 4, 23)
+      doc.text(qtyText, 76, 23, { align: 'right' })
+
+      doc.setLineWidth(0.2)
+      doc.line(4, 25.5, 76, 25.5)
+
+      doc.setFontSize(9.5)
+      doc.text(`${item.frequency || '-'} • ${item.dosage || '-'}`, 40, 32, { align: 'center' })
+
+      doc.setFont('helvetica', 'italic')
+      doc.setFontSize(7.5)
+      doc.text(item.instructions || 'Sesudah makan', 40, 38, { align: 'center' })
+
+      doc.setFont('helvetica', 'bold')
+      doc.setFontSize(6.5)
+      doc.text(`Durasi: ${item.duration || '-'} | Semoga Lekas Sembuh`, 40, 45, { align: 'center' })
+    })
+
+    doc.save(`Etiket_${prescription.prescriptionNo}.pdf`)
   }
 
   useEffect(() => {
@@ -202,7 +279,7 @@ export default function PharmacyDetailPage({ params }: { params: Promise<{ id: s
                 <Settings className="w-4 h-4 text-primary" /> Edit Resep
               </button>
            )}
-           <button className="flex items-center gap-2 px-4 py-2 bg-gray-900 text-white font-black text-[11px] rounded-xl hover:bg-black transition-all uppercase tracking-widest shadow-lg">
+           <button onClick={handlePrintEtiket} className="flex items-center gap-2 px-4 py-2 bg-gray-900 text-white font-black text-[11px] rounded-xl hover:bg-black transition-all uppercase tracking-widest shadow-lg">
              <Printer className="w-4 h-4 text-primary" /> Cetak Etiket
            </button>
         </div>
@@ -285,8 +362,12 @@ export default function PharmacyDetailPage({ params }: { params: Promise<{ id: s
                                                 item.instructions?.includes('[Eksternal]') ||
                                                 item.instructions?.includes('Apotek Luar') ||
                                                 item.instructions?.includes('Eksternal');
-                             const isShort = !isRacikan && !isExternal && (item.availableStock || 0) < (item.quantity || 0)
-                             const subtotal = isExternal ? 0 : (item.quantity || 0) * (item.sellingPrice || 0)
+                             const isShort = !isExternal && (
+                               isRacikan
+                                 ? Boolean(item.isShort || item.components?.some((c: any) => (c.availableStock || 0) < ((c.quantity || 0) * (item.quantity || 1))))
+                                 : (item.availableStock || 0) < (item.quantity || 0)
+                             )
+                             const subtotal = isExternal ? 0 : (item.totalRacikanPrice !== undefined ? item.totalRacikanPrice : (item.quantity || 0) * (item.sellingPrice || 0))
 
                              return (
                                 <tr key={item.id || idx} className={`hover:bg-gray-50/30 transition-colors group ${isExternal ? 'bg-rose-50/20' : ''}`}>
@@ -319,14 +400,22 @@ export default function PharmacyDetailPage({ params }: { params: Promise<{ id: s
                                       
                                       {isRacikan && !isEditing && item.components && (
                                         <div className="mt-4 grid grid-cols-1 gap-2 pl-14">
-                                           {item.components.map((c: any) => (
-                                             <div key={c.id} className="flex items-center gap-3 text-[10px] font-bold text-gray-500 bg-gray-50/50 p-2 rounded-xl border border-gray-100 border-dashed">
-                                                <div className="w-1.5 h-1.5 rounded-full bg-indigo-300" />
-                                                <span className="w-12 text-indigo-600">{Number(c.quantity).toLocaleString('id-ID', { maximumFractionDigits: 2 })} {c.usedUnit || 'Unit'}</span>
-                                                <span className="flex-1 truncate">{c.medicine?.medicineName}</span>
-                                                <span className="text-gray-300">[{Number(c.availableStock || 0).toLocaleString('id-ID', { maximumFractionDigits: 2 })} {c.storageUnit || 'Stock'}]</span>
-                                             </div>
-                                           ))}
+                                           {item.components.map((c: any) => {
+                                             const totalCompNeeded = c.requiredQty ?? ((Number(c.quantity) || 0) * (Number(item.quantity) || 1))
+                                             const compShort = (Number(c.availableStock) || 0) < totalCompNeeded
+                                             return (
+                                               <div key={c.id} className={`flex items-center gap-3 text-[10px] font-bold p-2 rounded-xl border border-dashed ${compShort ? 'bg-rose-50/70 text-rose-700 border-rose-200' : 'bg-gray-50/50 text-gray-500 border-gray-100'}`}>
+                                                  <div className={`w-1.5 h-1.5 rounded-full ${compShort ? 'bg-rose-500' : 'bg-indigo-300'}`} />
+                                                  <span className="w-28 text-indigo-600">
+                                                    {Number(c.quantity).toLocaleString('id-ID', { maximumFractionDigits: 2 })}/rck (Tot: {Number(totalCompNeeded).toLocaleString('id-ID', { maximumFractionDigits: 2 })} {c.usedUnit || c.unit || 'Unit'})
+                                                  </span>
+                                                  <span className="flex-1 truncate">{c.medicine?.medicineName}</span>
+                                                  <span className={compShort ? 'text-rose-600 font-black' : 'text-gray-400'}>
+                                                    [Stok: {Number(c.availableStock || 0).toLocaleString('id-ID', { maximumFractionDigits: 2 })} {c.storageUnit || 'Stock'}]
+                                                  </span>
+                                               </div>
+                                             )
+                                           })}
                                         </div>
                                       )}
                                    </td>
@@ -334,7 +423,10 @@ export default function PharmacyDetailPage({ params }: { params: Promise<{ id: s
                                       {isExternal ? (
                                         <span className="text-[9px] font-black text-rose-600 bg-rose-50 border border-rose-100 px-2.5 py-1 rounded-xl uppercase tracking-widest">Apotek Luar</span>
                                       ) : isRacikan ? (
-                                        <span className="text-[9px] font-black text-gray-400 uppercase tracking-widest">Multi-Batch</span>
+                                        <div className={`inline-flex flex-col items-center px-3 py-2 rounded-2xl border ${isShort ? 'bg-rose-50 border-rose-200 text-rose-600 animate-pulse' : 'bg-emerald-50/50 border-emerald-100 text-emerald-700'}`}>
+                                           <span className="text-[9px] font-black uppercase tracking-widest">{isShort ? 'Stok Bahan Kurang' : 'Bahan Tersedia'}</span>
+                                           <span className="text-[8px] font-bold text-gray-400 uppercase mt-0.5">{item.components?.length || 0} Komponen</span>
+                                        </div>
                                       ) : (
                                         <div className={`inline-flex flex-col items-center p-2 rounded-2xl min-w-[80px] border ${isShort ? 'bg-rose-50 border-rose-100 animate-pulse' : 'bg-emerald-50/50 border-emerald-100'}`}>
                                            <span className={`text-lg font-black leading-none ${isShort ? 'text-rose-600' : 'text-emerald-600'}`}>{Number(item.availableStock || 0).toLocaleString('id-ID', { maximumFractionDigits: 2 })}</span>
@@ -453,7 +545,7 @@ export default function PharmacyDetailPage({ params }: { params: Promise<{ id: s
                       <p className="text-[10px] font-bold text-emerald-600 mt-2 uppercase tracking-tighter">STOK TERPOTONG & JURNAL TERCATAT</p>
                       <div className="mt-6 pt-6 border-t border-emerald-100/50">
                          <p className="text-[9px] font-black text-emerald-400 uppercase">Apoteker Penanggung Jawab</p>
-                         <p className="text-[11px] font-black text-emerald-600 mt-1 uppercase italic tracking-widest">{prescription.pharmacistId?.slice(0, 8) || 'SYSTEM ADMIN'}</p>
+                         <p className="text-[11px] font-black text-emerald-600 mt-1 uppercase italic tracking-widest">{prescription.pharmacistName || prescription.pharmacistId?.slice(0, 8) || 'APOTEKER KLINIK'}</p>
                       </div>
                       <button
                         type="button"

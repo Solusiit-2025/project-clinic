@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { PrismaClient } from '@prisma/client';
 
 import { prisma } from '../lib/prisma';
+import { CacheService } from '../lib/cache';
 
 export const resetTransactions = async (req: Request, res: Response) => {
   const { confirmationText, clinicId } = req.body;
@@ -264,6 +265,9 @@ export const updateRolePermissions = async (req: Request, res: Response) => {
         }))
       })
     });
+
+    // Invalidate role permissions cache immediately
+    CacheService.invalidateRolePermissions();
 
     return res.status(200).json({ message: 'Konfigurasi hak akses berhasil disimpan' });
   } catch (error: any) {
