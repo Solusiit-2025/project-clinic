@@ -81,7 +81,7 @@ api.interceptors.response.use(
 
     // ── Session fully invalid (not just expired) → force logout ──────────
     if (status === 401 && !shouldAttemptRefresh && !originalRequest.url?.includes('auth/login')) {
-      forceLogout()
+      forceLogout(error.response?.data?.message)
       return Promise.reject(error)
     }
 

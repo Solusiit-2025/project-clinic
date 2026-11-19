@@ -242,7 +242,14 @@ export const getDoctors = async (req: Request, res: Response) => {
         : {
             include: {
               departments: { include: { clinic: true } },
-              user: { select: { id: true, username: true } },
+              user: {
+                select: {
+                  id: true,
+                  username: true,
+                  email: true,
+                  clinics: { select: { clinicId: true } },
+                },
+              },
             },
           }) as any),
       orderBy: { name: 'asc' },
@@ -364,6 +371,18 @@ export const createDoctor = async (req: Request, res: Response) => {
       })
     }
 
+    // Pastikan akun user dokter tetap tidak lagi berstatus guest account
+    if (userId) {
+      await prisma.user.update({
+        where: { id: userId },
+        data: {
+          isGuestAccount: false,
+          guestExpiryDate: null,
+          ...(email ? { email } : {}),
+        },
+      })
+    }
+
     CacheService.invalidateUser(userId)
     res.status(201).json(doctor)
   } catch (e: any) {
@@ -430,6 +449,18 @@ export const updateDoctor = async (req: Request, res: Response) => {
       await prisma.userClinic.createMany({
         data: cIds.map((cid: string) => ({ userId: doctor.userId, clinicId: cid })),
         skipDuplicates: true,
+      })
+    }
+
+    // Pastikan akun user dokter tetap tidak lagi berstatus guest account dan sinkronkan email jika diisi
+    if (doctor.userId) {
+      await prisma.user.update({
+        where: { id: doctor.userId },
+        data: {
+          isGuestAccount: false,
+          guestExpiryDate: null,
+          ...(email ? { email } : {}),
+        },
       })
     }
 

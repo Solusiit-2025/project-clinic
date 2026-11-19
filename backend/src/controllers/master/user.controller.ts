@@ -115,7 +115,17 @@ export const updateUser = async (req: Request, res: Response) => {
   try {
     const { id } = req.params
     const { email, username, password, name, phone, role, isActive, clinicIds } = req.body
-    const data: any = { email, username, name, phone, role: role as Role, isActive }
+    const data: any = {
+      email,
+      username,
+      name,
+      phone,
+      role: role as Role,
+      isActive,
+      // Jika user dikelola melalui Master Users (diberi email / diaktifkan), pastikan bukan lagi akun guest sementara
+      isGuestAccount: false,
+      guestExpiryDate: null,
+    }
     if (password) data.password = await bcrypt.hash(password, 10)
 
     if (clinicIds && Array.isArray(clinicIds)) {

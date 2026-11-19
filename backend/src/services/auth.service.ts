@@ -1,6 +1,7 @@
 import jwt from 'jsonwebtoken'
 import bcrypt from 'bcrypt'
 import { prisma } from '../lib/prisma'
+import { CacheService } from '../lib/cache'
 
 // JWT_SECRET must be set in environment variables for security
 const JWT_SECRET = process.env.JWT_SECRET
@@ -24,16 +25,23 @@ export class AuthService {
     return { accessToken, refreshToken }
   }
   static async login(email: string, password: string) {
-    // Support both EMAIL and USERNAME login
+    const cleanIdentifier = String(email || '').trim()
+
+    // Support EMAIL, USERNAME, and Doctor Email login (case-insensitive)
     const user = await prisma.user.findFirst({
       where: {
         OR: [
-          { email: email }, // Standard email login
-          { username: email } // Allow username login (for guest doctor with SIP)
+          { email: { equals: cleanIdentifier, mode: 'insensitive' } },
+          { username: { equals: cleanIdentifier, mode: 'insensitive' } },
+          { doctor: { email: { equals: cleanIdentifier, mode: 'insensitive' } } },
         ]
       },
       include: {
-        doctor: true
+        doctor: {
+          include: {
+            departments: { select: { id: true, clinicId: true } }
+          }
+        }
       }
     })
 
@@ -52,11 +60,40 @@ export class AuthService {
       throw new Error('Email/Username atau password salah')
     }
 
-    // Update last login
-    await prisma.user.update({
-      where: { id: user.id },
-      data: { lastLogin: new Date() },
-    })
+    // Auto-heal jika akun dokter tamu sudah diangkat menjadi dokter/user tetap
+    // (memiliki email tetap atau sudah ditempatkan di departemen/poli tetap)
+    const isPromotedToPermanent =
+      Boolean(user.email) || ((user.doctor as any)?.departments?.length || 0) > 0
+
+    if (user.isGuestAccount && isPromotedToPermanent) {
+      await prisma.user.update({
+        where: { id: user.id },
+        data: {
+          isGuestAccount: false,
+          guestExpiryDate: null,
+          lastLogin: new Date(),
+        },
+      })
+      user.isGuestAccount = false
+      user.guestExpiryDate = null
+    } else if (
+      user.isGuestAccount &&
+      user.guestExpiryDate &&
+      new Date(user.guestExpiryDate) < new Date()
+    ) {
+      throw new Error(
+        'Masa aktif akun Dokter Tamu telah berakhir. Silakan hubungi Administrator untuk penugasan baru.'
+      )
+    } else {
+      // Update last login
+      await prisma.user.update({
+        where: { id: user.id },
+        data: { lastLogin: new Date() },
+      })
+    }
+
+    // Invalidate auth cache on login so fresh user state is always loaded
+    CacheService.invalidateUser(user.id)
 
     const userClinics = await prisma.userClinic.findMany({
       where: { userId: user.id },

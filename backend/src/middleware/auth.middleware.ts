@@ -59,12 +59,23 @@ export async function authMiddleware(req: any, res: Response, next: NextFunction
 
     // Check Guest Doctor Account Expiry if applicable
     if (user.isGuestAccount && user.guestExpiryDate && new Date(user.guestExpiryDate) < new Date()) {
-      CacheService.invalidateUser(decoded.id)
-      res.clearCookie('auth_token', { path: '/' })
-      return res.status(401).json({
-        message: 'Masa aktif akun Dokter Tamu telah berakhir.',
-        code: 'GUEST_EXPIRED',
-      })
+      // Jika akun telah memiliki email permanen (diangkat menjadi dokter/user tetap), otomatis bersihkan flag guest
+      if (user.email) {
+        await prisma.user.update({
+          where: { id: user.id },
+          data: { isGuestAccount: false, guestExpiryDate: null },
+        })
+        user.isGuestAccount = false
+        user.guestExpiryDate = null
+        CacheService.invalidateUser(decoded.id)
+      } else {
+        CacheService.invalidateUser(decoded.id)
+        res.clearCookie('auth_token', { path: '/' })
+        return res.status(401).json({
+          message: 'Masa aktif akun Dokter Tamu telah berakhir.',
+          code: 'GUEST_EXPIRED',
+        })
+      }
     }
 
     const { password: _, doctor, clinics: userClinics, ...userWithoutPassword } = user as any
