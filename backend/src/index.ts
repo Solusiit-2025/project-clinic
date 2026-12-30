@@ -156,8 +156,11 @@ app.use((err: any, req: express.Request, res: express.Response, next: express.Ne
 });
 
 // Start server
+import { startAutoDepreciationScheduler } from './services/assetDepreciation.service';
+
 httpServer.listen(PORT, () => {
   console.log(`Server running on http://localhost:${PORT}`);
+  startAutoDepreciationScheduler();
 });
 
 // Graceful shutdown

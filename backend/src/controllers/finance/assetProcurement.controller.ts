@@ -1,6 +1,7 @@
 import { Request, Response } from 'express'
 import { prisma } from '../../lib/prisma'
 import { v4 as uuidv4 } from 'uuid'
+import { assertSufficientCashBalance, InsufficientBalanceError } from '../../utils/cashBalanceGuard'
 
 
 // Helper: Generate PO Number
@@ -321,6 +322,9 @@ export const payInstallment = async (req: Request, res: Response) => {
     }
     
     await prisma.$transaction(async (tx) => {
+      // Validasi saldo Kas/Bank sebelum pembayaran cicilan aset
+      await assertSufficientCashBalance(tx, kasAccount.id, schedule.totalAmount, targetClinicId, { forceCheck: true })
+
       // Create Journal
       const journal = await tx.journalEntry.create({
         data: {
@@ -383,8 +387,11 @@ export const payInstallment = async (req: Request, res: Response) => {
     })
     
     res.json({ message: 'Payment recorded successfully' })
-  } catch (error) {
+  } catch (error: any) {
     console.error(error)
+    if (error instanceof InsufficientBalanceError) {
+      return res.status(400).json({ error: error.message, message: error.message })
+    }
     res.status(500).json({ error: 'Failed to process payment' })
   }
 }

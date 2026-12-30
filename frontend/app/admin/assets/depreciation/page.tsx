@@ -169,10 +169,10 @@ export default function DepreciationPage() {
            <div className="relative z-10">
               <div className="flex items-center gap-3 mb-4">
                 <FiInfo className="w-5 h-5 text-indigo-200" />
-                <span className="text-[10px] font-black uppercase tracking-[0.2em] text-indigo-100">Info Otomatisasi</span>
+                <span className="text-[10px] font-black uppercase tracking-[0.2em] text-indigo-100">Otomatisasi Bulanan Aktif</span>
               </div>
               <p className="text-sm font-bold leading-relaxed text-indigo-50">
-                Sistem akan melewatkan aset yang sudah mencapai nilai residu atau yang sudah disusutkan pada periode terpilih.
+                Penyusutan bulan berjalan diproses <strong>otomatis oleh sistem</strong> (idempotent, 1× per aset per bulan). Tombol massal tetap tersedia untuk memproses bulan tertunda atau mengecek ulang secara manual.
               </p>
            </div>
         </div>

@@ -917,6 +917,9 @@ export async function ensureClinicInventorySynced(clinicId?: string, force = fal
         continue
       }
 
+      // Mark guard FIRST so concurrent requests never pile up heavy sync transactions
+      CacheService.set(guardKey, true, 300)
+
       await prisma.$transaction(
         async (tx) => {
           const stocks = await tx.inventoryStock.findMany({
@@ -932,13 +935,13 @@ export async function ensureClinicInventorySynced(clinicId?: string, force = fal
             },
           })
 
-          const productIds = new Set<string>()
+          const dirtyProductIds = new Set<string>()
           for (const s of stocks) {
-            productIds.add(s.productId)
             const cost = resolveStockUnitCost(s)
             const sell = resolveStockSellingPrice(s)
 
             if ((s.unitCost === 0 && cost > 0) || (s.sellingPrice === 0 && sell > 0)) {
+              dirtyProductIds.add(s.productId)
               await tx.inventoryStock.update({
                 where: { id: s.id },
                 data: {
@@ -952,6 +955,7 @@ export async function ensureClinicInventorySynced(clinicId?: string, force = fal
               s.batch &&
               (s.batch.currentQty !== s.onHandQty || (s.batch.purchasePrice === 0 && cost > 0))
             ) {
+              dirtyProductIds.add(s.productId)
               await tx.inventoryBatch.update({
                 where: { id: s.batch.id },
                 data: {
@@ -962,8 +966,9 @@ export async function ensureClinicInventorySynced(clinicId?: string, force = fal
             }
           }
 
-          if (productIds.size > 0) {
-            await InventoryService.syncMultipleProductsQuantity(tx, Array.from(productIds), cId)
+          // Only sync Product.quantity for products that actually had fixes
+          if (dirtyProductIds.size > 0) {
+            await InventoryService.syncMultipleProductsQuantity(tx, Array.from(dirtyProductIds), cId)
           }
 
           await syncClinicInventoryValuationToGL(cId, {
@@ -971,10 +976,8 @@ export async function ensureClinicInventorySynced(clinicId?: string, force = fal
             reason: 'Sinkronisasi Otomatis Valuasi Persediaan Modul Stok & Laporan Keuangan',
           })
         },
-        { timeout: 60000 }
+        { timeout: 30000 }
       )
-
-      CacheService.set(guardKey, true, 30)
     }
   } catch (err) {
     console.error('[ensureClinicInventorySynced] Warning:', (err as Error).message)

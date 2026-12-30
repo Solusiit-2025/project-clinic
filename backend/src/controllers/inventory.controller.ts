@@ -29,7 +29,10 @@ export const getBranchStocks = async (req: Request, res: Response) => {
       return res.status(400).json({ message: 'branchId is required' });
     }
 
-    await ensureClinicInventorySynced(branchId as string);
+    // Jalankan sync ledger secara non-blocking di background agar GET /inventory/stocks tetap cepat
+    void ensureClinicInventorySynced(branchId as string).catch((err) =>
+      console.error('Background inventory sync failed:', err?.message || err)
+    );
 
     // Drill-down logic: If productId is provided, return detailed batch breakdown
     if (productId) {
@@ -167,7 +170,10 @@ export const getStockMutations = async (req: Request, res: Response) => {
       return res.status(400).json({ message: 'branchId is required' });
     }
 
-    await ensureClinicInventorySynced(branchId as string);
+    // Jalankan sync ledger secara non-blocking di background agar GET /inventory/stocks tetap cepat
+    void ensureClinicInventorySynced(branchId as string).catch((err) =>
+      console.error('Background inventory sync failed:', err?.message || err)
+    );
 
     const whereClause: any = { branchId: branchId as string };
     if (productId) whereClause.productId = productId as string;

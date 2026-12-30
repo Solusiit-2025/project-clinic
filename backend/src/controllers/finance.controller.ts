@@ -3,6 +3,7 @@ import { prisma } from '../lib/prisma'
 import { getPaginationOptions, PaginatedResult } from '../utils/pagination'
 import { parseLocalDate } from '../utils/date'
 import { roundCurrency } from '../utils/currency'
+import { assertSufficientCashBalance, InsufficientBalanceError } from '../utils/cashBalanceGuard'
 
 /**
  * Get all invoices with filtering (Paginated)
@@ -961,23 +962,13 @@ export const createExpense = async (req: Request, res: Response) => {
       if (!creditCoaId) return res.status(400).json({ message: 'Akun Bank tujuan belum terhubung ke COA.' })
     }
 
-    // Check balance sufficiency
+    // Check balance sufficiency using shared guard (shows clear PERHATIAN message for minus/insufficient balance)
     const numericAmount = parseFloat(amount)
-    const aggregates = await prisma.journalDetail.aggregate({
-      where: {
-        coaId: creditCoaId,
-        journalEntry: { ...(currentClinicId ? { clinicId: currentClinicId } : {}) }
-      },
-      _sum: { debit: true, credit: true }
-    })
-    const coaTarget = await prisma.chartOfAccount.findUnique({ where: { id: creditCoaId } })
-    const netBalance = (aggregates._sum.debit || 0) - (aggregates._sum.credit || 0)
-    const currentBalance = (coaTarget?.openingBalance || 0) + netBalance
-
-    if (currentBalance < numericAmount) {
-      return res.status(400).json({
-        message: `Saldo ${coaTarget?.name || 'Kas/Bank'} saat ini (${new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0 }).format(currentBalance)}) tidak mencukupi untuk transaksi sejumlah ${new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0 }).format(numericAmount)}. Silakan pilih akun Kas/Bank lain.`
-      })
+    const coaTarget = await prisma.chartOfAccount.findUnique({ where: { id: creditCoaId }, select: { name: true } })
+    try {
+      await assertSufficientCashBalance(prisma, creditCoaId, numericAmount, currentClinicId, { forceCheck: true })
+    } catch (balErr: any) {
+      return res.status(400).json({ message: balErr.message })
     }
 
     // 3. ATOMIC TRANSACTION
@@ -1133,6 +1124,16 @@ export const createCashTransfer = async (req: Request, res: Response) => {
       return res.status(400).json({ message: 'Data transfer tidak lengkap' })
     }
 
+    const numericAmount = parseFloat(amount)
+    if (!numericAmount || numericAmount <= 0) {
+      return res.status(400).json({ message: 'Jumlah transfer harus lebih dari 0' })
+    }
+    if (fromCoaId === toCoaId) {
+      return res.status(400).json({ message: 'Akun asal dan akun tujuan tidak boleh sama' })
+    }
+
+    await assertSufficientCashBalance(prisma, fromCoaId, numericAmount, clinicId, { forceCheck: true })
+
     const count = await prisma.cashTransfer.count()
     const transferNo = `TRF-${Date.now().toString().slice(-6)}-${(count + 1).toString().padStart(3, '0')}`
 
@@ -1142,7 +1143,7 @@ export const createCashTransfer = async (req: Request, res: Response) => {
         date: new Date(`${date}T00:00:00+07:00`),
         fromCoaId,
         toCoaId,
-        amount: parseFloat(amount),
+        amount: numericAmount,
         description,
         status: 'DRAFT',
         clinicId
@@ -1150,8 +1151,8 @@ export const createCashTransfer = async (req: Request, res: Response) => {
     })
 
     res.status(201).json(transfer)
-  } catch (e) {
-    res.status(500).json({ message: (e as Error).message })
+  } catch (e: any) {
+    res.status(e instanceof InsufficientBalanceError ? 400 : 500).json({ message: e.message })
   }
 }
 
@@ -1217,6 +1218,9 @@ export const postCashTransfer = async (req: Request, res: Response) => {
     if (transfer.status === 'POSTED') return res.status(400).json({ message: 'Data sudah diposting' })
 
     const result = await prisma.$transaction(async (tx) => {
+      // Validasi saldo akun pengirim sebelum posting transfer
+      await assertSufficientCashBalance(tx, transfer.fromCoaId, transfer.amount, transfer.clinicId, { forceCheck: true })
+
       // 1. Create Journal Entry
       const journal = await tx.journalEntry.create({
         data: {
@@ -1255,8 +1259,8 @@ export const postCashTransfer = async (req: Request, res: Response) => {
     })
 
     res.json(result)
-  } catch (e) {
-    res.status(500).json({ message: (e as Error).message })
+  } catch (e: any) {
+    res.status(e instanceof InsufficientBalanceError ? 400 : 500).json({ message: e.message })
   }
 }
 

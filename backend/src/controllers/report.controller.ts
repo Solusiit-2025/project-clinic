@@ -2,6 +2,7 @@ import { Request, Response } from 'express'
 import { prisma } from '../lib/prisma'
 import { getPaginationOptions, PaginatedResult } from '../utils/pagination'
 import { parseLocalDate } from '../utils/date'
+import { assertSufficientCashBalance, InsufficientBalanceError } from '../utils/cashBalanceGuard'
 
 /**
  * Get Doctor Commission / Fee Report
@@ -188,11 +189,17 @@ export const payCommissions = async (req: Request, res: Response) => {
       
       if (!payableAcc) throw new Error('Akun Hutang Jasa Medik tidak ditemukan.')
 
+      // Validasi saldo Kas/Bank mencukupi sebelum pembayaran jasa medik
+      await assertSufficientCashBalance(tx, coaId, totalAmount, clinicId, { forceCheck: true })
+
+      const dateRef = (date ? String(date) : new Date().toISOString().slice(0, 10)).replace(/-/g, '')
+      const uniqueSuffix = `${Date.now().toString().slice(-6)}-${Math.random().toString(36).slice(2, 5).toUpperCase()}`
+
       await tx.journalEntry.create({
         data: {
           date: date ? parseLocalDate(String(date)) : new Date(),
           description: `Pembayaran Jasa Medik: ${doctorName} (${displayDesc})`,
-          referenceNo: `PAY-${Date.now().toString().slice(-6)}`,
+          referenceNo: `PAY-${dateRef}-${uniqueSuffix}`,
           entryType: 'SYSTEM',
           clinicId,
           details: {
@@ -209,7 +216,7 @@ export const payCommissions = async (req: Request, res: Response) => {
 
     res.json({ message: 'Pembayaran jasa medik berhasil diproses', data: result })
   } catch (e: any) {
-    res.status(500).json({ message: e.message })
+    res.status(e instanceof InsufficientBalanceError ? 400 : 500).json({ message: e.message })
   }
 }
 
@@ -375,26 +382,40 @@ export const getDiagnosisReport = async (req: Request, res: Response) => {
       ? (clinicId ? String(clinicId) : undefined)
       : (currentClinicId || (clinicId ? String(clinicId) : undefined))
 
+    const andConditions: any[] = [
+      {
+        OR: [
+          { diagnosis: { not: null } },
+          { icd10Id: { not: null } },
+          { secondaryIcd10s: { some: {} } }
+        ]
+      }
+    ]
+
+    if (search) {
+      const q = String(search).trim()
+      if (q) {
+        andConditions.push({
+          OR: [
+            { patient: { name: { contains: q, mode: 'insensitive' } } },
+            { patient: { medicalRecordNo: { contains: q, mode: 'insensitive' } } },
+            { diagnosis: { contains: q, mode: 'insensitive' } },
+            { icd10: { code: { contains: q, mode: 'insensitive' } } },
+            { icd10: { nameId: { contains: q, mode: 'insensitive' } } },
+            { secondaryIcd10s: { some: { code: { contains: q, mode: 'insensitive' } } } },
+            { secondaryIcd10s: { some: { nameId: { contains: q, mode: 'insensitive' } } } }
+          ]
+        })
+      }
+    }
+
     const where: any = {
       ...(finalClinicId ? { clinicId: finalClinicId } : {}),
       ...(Object.keys(dateWhere).length > 0 ? { recordDate: dateWhere } : {}),
-      OR: [
-        { diagnosis: { not: null } },
-        { icd10Id: { not: null } },
-        { secondaryIcd10s: { some: {} } }
-      ],
-      ...(search ? {
-        OR: [
-          { patient: { name: { contains: String(search), mode: 'insensitive' } } },
-          { patient: { medicalRecordNo: { contains: String(search), mode: 'insensitive' } } },
-          { diagnosis: { contains: String(search), mode: 'insensitive' } },
-          { icd10: { code: { contains: String(search), mode: 'insensitive' } } },
-          { icd10: { nameId: { contains: String(search), mode: 'insensitive' } } }
-        ]
-      } : {})
+      AND: andConditions
     }
 
-    const [total, results] = await Promise.all([
+    const [total, results, clinicInfo] = await Promise.all([
       prisma.medicalRecord.count({ where }),
       prisma.medicalRecord.findMany({
         where,
@@ -407,7 +428,10 @@ export const getDiagnosisReport = async (req: Request, res: Response) => {
         orderBy: { recordDate: 'desc' },
         skip: pageParam ? skip : undefined,
         take: pageParam ? take : undefined,
-      })
+      }),
+      finalClinicId
+        ? prisma.clinic.findUnique({ where: { id: finalClinicId }, select: { name: true, code: true } })
+        : Promise.resolve(null)
     ])
 
     const reportData = results.map((item: any) => {
@@ -419,20 +443,25 @@ export const getDiagnosisReport = async (req: Request, res: Response) => {
       const secondaryNames = (item.secondaryIcd10s || []).map((s: any) => s.nameId)
       const allNames = [...primaryName, ...secondaryNames].join('; ') || null
 
+      const normGender = normalizeGenderToLP(item.patient?.gender)
+      const refDate = new Date(item.recordDate)
+      const patientAge = item.patient?.dateOfBirth
+        ? Math.max(0, Math.floor((refDate.getTime() - new Date(item.patient.dateOfBirth).getTime()) / 31557600000))
+        : null
+
       return {
         id: item.id,
         recordNo: item.recordNo,
         recordDate: item.recordDate,
         patientName: item.patient?.name || 'N/A',
         patientMRN: item.patient?.medicalRecordNo || 'N/A',
-        patientGender: item.patient?.gender || '-',
-        patientAge: item.patient?.dateOfBirth 
-          ? Math.floor((new Date().getTime() - new Date(item.patient.dateOfBirth).getTime()) / 31557600000) 
-          : null,
+        patientGender: normGender || item.patient?.gender || '-',
+        patientAge,
         doctorName: item.doctor?.name || '-',
         diagnosis: item.diagnosis || '-',
         icd10Code: allCodes,
-        icd10Name: allNames
+        icd10Name: allNames,
+        clinicName: clinicInfo?.name || 'Semua Cabang',
       }
     })
 
@@ -448,6 +477,17 @@ export const getDiagnosisReport = async (req: Request, res: Response) => {
   } catch (e: any) {
     res.status(500).json({ message: e.message })
   }
+}
+
+/**
+ * Helper: Normalisasi berbagai format gender di database menjadi 'L' | 'P' | null
+ */
+function normalizeGenderToLP(raw?: string | null): 'L' | 'P' | null {
+  if (!raw) return null
+  const g = String(raw).trim().toUpperCase()
+  if (['L', 'LAKI-LAKI', 'LAKI', 'LAKI LAKI', 'M', 'MALE', 'PRIA'].includes(g)) return 'L'
+  if (['P', 'PEREMPUAN', 'F', 'FEMALE', 'WANITA'].includes(g)) return 'P'
+  return null
 }
 
 /**
@@ -483,25 +523,31 @@ export const getLbkReport = async (req: Request, res: Response) => {
     const records = await prisma.medicalRecord.findMany({
       where,
       include: {
-        patient: { select: { id: true, gender: true, dateOfBirth: true } },
+        patient: { select: { id: true, medicalRecordNo: true, name: true, gender: true, dateOfBirth: true } },
         icd10: { select: { id: true, code: true, nameId: true, nameEn: true } },
         secondaryIcd10s: { select: { id: true, code: true, nameId: true, nameEn: true } }
       }
     });
 
-    // FIX: Filter referral hanya yang sudah terkirim/selesai (bukan pending)
-    const referralsCount = await prisma.referral.count({
+    // Referral: pisahkan internal vs eksternal (bukan pending)
+    const referralsList = await prisma.referral.findMany({
       where: {
         status: { notIn: ['pending'] },
         medicalRecord: {
           ...(finalClinicId ? { clinicId: finalClinicId } : {}),
           ...(Object.keys(dateWhere).length > 0 ? { recordDate: dateWhere } : {})
         }
-      }
+      },
+      select: { id: true, type: true, toHospitalName: true, status: true }
     });
+    const referralsCount = referralsList.length;
+    const rujukanExternal = referralsList.filter(
+      (r) => String(r.type || '').toLowerCase() === 'external' || Boolean(r.toHospitalName)
+    ).length;
+    const rujukanInternal = referralsCount - rujukanExternal;
 
-    // FIX: BirthRecord di-filter by clinicId melalui relasi medicalRecord
-    const births = await prisma.birthRecord.findMany({
+    // BirthRecord di-filter by clinicId melalui relasi medicalRecord
+    const birthsRaw = await prisma.birthRecord.findMany({
       where: {
         ...(Object.keys(dateWhere).length > 0 ? { birthDate: dateWhere } : {}),
         ...(finalClinicId ? { medicalRecord: { clinicId: finalClinicId } } : {})
@@ -510,8 +556,12 @@ export const getLbkReport = async (req: Request, res: Response) => {
         patient: { select: { name: true, address: true } }
       }
     });
+    const births = birthsRaw.map((b: any) => ({
+      ...b,
+      gender: normalizeGenderToLP(b.gender) || b.gender || '-'
+    }));
 
-    // FIX: Deaths di-filter clinicId via medicalRecords, ambil dateOfBirth untuk hitung umur
+    // Deaths di-filter clinicId via medicalRecords, ambil dateOfBirth untuk hitung umur
     const deathsRaw = await prisma.patient.findMany({
       where: {
         isDeceased: true,
@@ -532,21 +582,25 @@ export const getLbkReport = async (req: Request, res: Response) => {
       }
     });
 
-    // Hitung umur saat meninggal dari dateOfBirth
+    // Hitung umur saat meninggal dari dateOfBirth & normalisasi gender
     const deaths = deathsRaw.map((p: any) => {
       let age: string | null = null;
       if (p.dateOfBirth && p.dateOfDeath) {
-        const ageYears = Math.floor(
+        const ageYears = Math.max(0, Math.floor(
           (new Date(p.dateOfDeath).getTime() - new Date(p.dateOfBirth).getTime()) / 31557600000
-        );
+        ));
         age = `${ageYears} tahun`;
       } else if (p.dateOfBirth) {
-        const ageYears = Math.floor(
+        const ageYears = Math.max(0, Math.floor(
           (new Date().getTime() - new Date(p.dateOfBirth).getTime()) / 31557600000
-        );
+        ));
         age = `${ageYears} tahun`;
       }
-      return { ...p, age };
+      return {
+        ...p,
+        gender: normalizeGenderToLP(p.gender) || p.gender || '-',
+        age
+      };
     });
 
     const registrations = await prisma.registration.findMany({
@@ -554,18 +608,32 @@ export const getLbkReport = async (req: Request, res: Response) => {
         ...(finalClinicId ? { clinicId: finalClinicId } : {}),
         ...(Object.keys(dateWhere).length > 0 ? { registrationDate: dateWhere } : {})
       },
-      select: { id: true, patientId: true, registrationDate: true }
+      select: {
+        id: true,
+        patientId: true,
+        registrationDate: true,
+        isDirectLab: true,
+        patient: { select: { gender: true } },
+        department: { select: { id: true, name: true } },
+        doctor: { select: { id: true, specialization: true } }
+      },
+      orderBy: { registrationDate: 'asc' }
     });
 
     const totalVisits = registrations.length;
     let newVisits = 0;
     let oldVisits = 0;
+    let baruL = 0;
+    let baruP = 0;
+    let lamaL = 0;
+    let lamaP = 0;
+    let dentalVisits = 0;
+    const deptMap = new Map<string, { name: string; baru: number; lama: number; L: number; P: number; total: number }>();
 
     if (totalVisits > 0) {
       const visitPatientIds = Array.from(new Set(registrations.map((r: any) => r.patientId)));
 
-      // FIX: Kunjungan BARU = registrasi pertama pasien dalam periode ini
-      // Ambil tanggal registrasi pertama tiap pasien dari seluruh riwayat klinik
+      // Kunjungan BARU = registrasi pertama pasien sepanjang riwayat klinik yang jatuh di dalam periode ini
       const firstVisitData = await (prisma as any).registration.groupBy({
         by: ['patientId'],
         _min: { registrationDate: true },
@@ -577,35 +645,188 @@ export const getLbkReport = async (req: Request, res: Response) => {
       const firstVisitMap = new Map(
         firstVisitData.map((r: any) => [r.patientId, r._min.registrationDate])
       );
+      const countedNewPatientIds = new Set<string>();
+      const startBoundary = startDate ? parseLocalDate(String(startDate)) : null;
 
       registrations.forEach((r: any) => {
+        const g: 'L' | 'P' = normalizeGenderToLP(r.patient?.gender) || 'P';
         const firstDate = firstVisitMap.get(r.patientId) as Date | undefined;
-        if (startDate && firstDate) {
-          const firstVisitInPeriod = new Date(firstDate) >= parseLocalDate(String(startDate));
+        let isBaruVisit = false;
+        if (startBoundary && firstDate) {
+          const firstVisitInPeriod = new Date(firstDate) >= startBoundary;
           const isThisTheFirstVisit =
+            !countedNewPatientIds.has(r.patientId) &&
             new Date(firstDate as any).getTime() === new Date(r.registrationDate).getTime();
           if (firstVisitInPeriod && isThisTheFirstVisit) {
-            newVisits++;
-          } else {
-            oldVisits++;
+            countedNewPatientIds.add(r.patientId);
+            isBaruVisit = true;
           }
+        }
+
+        if (isBaruVisit) {
+          newVisits++;
+          if (g === 'L') baruL++; else baruP++;
         } else {
           oldVisits++;
+          if (g === 'L') lamaL++; else lamaP++;
         }
+
+        // Nama poli / unit
+        let deptName = r.department?.name || '';
+        if (!deptName) {
+          if (r.isDirectLab) deptName = 'Laboratorium (Langsung)';
+          else if (r.doctor?.specialization) deptName = `Poli ${r.doctor.specialization}`;
+          else deptName = 'Poli Umum';
+        }
+        if (deptName.toLowerCase().includes('gigi') || deptName.toLowerCase().includes('dental')) {
+          dentalVisits++;
+        }
+        if (!deptMap.has(deptName)) {
+          deptMap.set(deptName, { name: deptName, baru: 0, lama: 0, L: 0, P: 0, total: 0 });
+        }
+        const dEntry = deptMap.get(deptName)!;
+        if (isBaruVisit) dEntry.baru++; else dEntry.lama++;
+        if (g === 'L') dEntry.L++; else dEntry.P++;
+        dEntry.total++;
       });
     }
 
-    // Hitung Umur dalam hari/bulan/tahun
+    const visitsByDepartment = Array.from(deptMap.values()).sort((a, b) => b.total - a.total);
+
+    // ── E.2 Pelayanan Gigi (Tindakan Poli Gigi) ──
+    const mrServices = await prisma.medicalRecordService.findMany({
+      where: {
+        medicalRecord: {
+          ...(finalClinicId ? { clinicId: finalClinicId } : {}),
+          ...(Object.keys(dateWhere).length > 0 ? { recordDate: dateWhere } : {})
+        }
+      },
+      include: {
+        service: { select: { serviceName: true, category: true } },
+        medicalRecord: {
+          select: {
+            doctor: { select: { specialization: true } },
+            registration: { select: { department: { select: { name: true } } } }
+          }
+        }
+      }
+    });
+
+    const dentalProcMap = new Map<string, number>();
+    let totalDentalProcedures = 0;
+    mrServices.forEach((ms: any) => {
+      const cat = String(ms.service?.category || '').toLowerCase();
+      const sName = String(ms.service?.serviceName || '');
+      const docSpec = String(ms.medicalRecord?.doctor?.specialization || '').toLowerCase();
+      const deptName = String(ms.medicalRecord?.registration?.department?.name || '').toLowerCase();
+      const isDental =
+        cat.includes('gigi') ||
+        cat.includes('dental') ||
+        sName.toLowerCase().includes('gigi') ||
+        sName.toLowerCase().includes('scaling') ||
+        sName.toLowerCase().includes('tambal') ||
+        sName.toLowerCase().includes('cabut') ||
+        docSpec.includes('gigi') ||
+        deptName.includes('gigi') ||
+        deptName.includes('dental');
+      if (isDental && sName) {
+        const qty = Number(ms.quantity) || 1;
+        totalDentalProcedures += qty;
+        dentalProcMap.set(sName, (dentalProcMap.get(sName) || 0) + qty);
+      }
+    });
+    const topDentalProcedures = Array.from(dentalProcMap.entries())
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 10);
+
+    // ── E.3 Pelayanan Laboratorium ──
+    const labOrders = await prisma.labOrder.findMany({
+      where: {
+        ...(Object.keys(dateWhere).length > 0 ? { orderDate: dateWhere } : {}),
+        ...(finalClinicId
+          ? {
+              OR: [
+                { medicalRecord: { clinicId: finalClinicId } },
+                { registration: { clinicId: finalClinicId } }
+              ]
+            }
+          : {})
+      },
+      include: {
+        results: {
+          include: {
+            testMaster: { select: { name: true, category: true } }
+          }
+        }
+      }
+    });
+    const labTestMap = new Map<string, { name: string; category: string; count: number }>();
+    let totalLabTests = 0;
+    let completedLabOrders = 0;
+    labOrders.forEach((lo: any) => {
+      if (lo.status === 'completed' || lo.status === 'verified') completedLabOrders++;
+      (lo.results || []).forEach((resItem: any) => {
+        const name = resItem.testMaster?.name || 'Pemeriksaan Lab';
+        const category = resItem.testMaster?.category || 'Umum';
+        totalLabTests++;
+        const prev = labTestMap.get(name);
+        if (prev) prev.count++;
+        else labTestMap.set(name, { name, category, count: 1 });
+      });
+    });
+    const topLabTests = Array.from(labTestMap.values())
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 10);
+
+    // ── E.4 Pelayanan Kefarmasian ──
+    const prescriptions = await prisma.prescription.findMany({
+      where: {
+        ...(Object.keys(dateWhere).length > 0 ? { prescriptionDate: dateWhere } : {}),
+        ...(finalClinicId ? { medicalRecord: { clinicId: finalClinicId } } : {})
+      },
+      select: {
+        id: true,
+        dispenseStatus: true,
+        items: {
+          select: { isRacikan: true, isExternal: true, instructions: true }
+        }
+      }
+    });
+    let dispensedRx = 0;
+    let totalRxItems = 0;
+    let racikanItems = 0;
+    let nonRacikanItems = 0;
+    let externalRxItems = 0;
+    prescriptions.forEach((rx: any) => {
+      if (rx.dispenseStatus === 'dispensed') dispensedRx++;
+      (rx.items || []).forEach((it: any) => {
+        totalRxItems++;
+        const isExt = Boolean(
+          it.isExternal ||
+            it.instructions?.includes('(Apotek Luar)') ||
+            it.instructions?.includes('[Eksternal]') ||
+            it.instructions?.includes('Apotek Luar') ||
+            it.instructions?.includes('Eksternal')
+        );
+        if (isExt) externalRxItems++;
+        if (it.isRacikan) racikanItems++;
+        else nonRacikanItems++;
+      });
+    });
+
+    // Hitung Umur dalam hari/bulan/tahun (tanpa celah 336-365 hari)
     const getAgeGroup = (dob: Date | null | undefined, recordDate: Date) => {
       if (!dob) return 'unknown';
-      const diffTime = Math.abs(recordDate.getTime() - new Date(dob).getTime());
+      const diffTime = recordDate.getTime() - new Date(dob).getTime();
+      if (diffTime < 0) return 'unknown';
       const diffDays = Math.floor(diffTime / (1000 * 60 * 60 * 24));
       
       if (diffDays <= 7) return '0-7h';
       if (diffDays <= 28) return '8-28h';
-      if (diffDays <= 335) return '1-11b'; // approx 11 months
       
       const ageYrs = Math.floor(diffDays / 365.25);
+      if (ageYrs < 1) return '1-11b';
       if (ageYrs >= 1 && ageYrs <= 4) return '1-4t';
       if (ageYrs >= 5 && ageYrs <= 9) return '5-9t';
       if (ageYrs >= 10 && ageYrs <= 14) return '10-14t';
@@ -617,7 +838,7 @@ export const getLbkReport = async (req: Request, res: Response) => {
     };
 
     // Cari kasus lama vs baru per penyakit per pasien
-    // Untuk ini, ambil record pertama pasien untuk tiap icd10 (termasuk sekunder) sebelum endDate
+    // Ambil record pertama pasien untuk tiap icd10 (termasuk sekunder) sebelum endDate
     const patientIds = Array.from(new Set(records.map(r => r.patientId)));
     const allPatientRecords = await prisma.medicalRecord.findMany({
       where: { 
@@ -630,13 +851,11 @@ export const getLbkReport = async (req: Request, res: Response) => {
 
     const firstRecordMap = new Map();
     allPatientRecords.forEach(r => {
-      // Primary
       if (r.icd10Id) {
         const pKey = `${r.patientId}_${r.icd10Id}`;
         const existing = firstRecordMap.get(pKey);
         if (!existing || r.recordDate < existing) firstRecordMap.set(pKey, r.recordDate);
       }
-      // Secondary
       if (r.secondaryIcd10s) {
         r.secondaryIcd10s.forEach(sec => {
           const pKey = `${r.patientId}_${sec.id}`;
@@ -647,12 +866,24 @@ export const getLbkReport = async (req: Request, res: Response) => {
     });
 
     const morbidityMap = new Map<string, any>();
+    const unknownDobPatientMap = new Map<string, { medicalRecordNo: string; name: string; gender: string }>();
+    let totalCasesL = 0;
+    let totalCasesP = 0;
 
     const processIcdForRecord = (r: any, icd: any) => {
       const icdCode = icd.code || 'Unknown';
       const icdName = icd.nameId || icd.nameEn || 'Unknown';
-      const gender = (r.patient?.gender === 'L' || r.patient?.gender === 'Laki-laki') ? 'L' : 'P';
+      const normalizedGender = normalizeGenderToLP(r.patient?.gender);
+      const gender: 'L' | 'P' = normalizedGender || 'P';
       const ageGroup = getAgeGroup(r.patient?.dateOfBirth, r.recordDate);
+
+      if (ageGroup === 'unknown' && r.patient?.id && !unknownDobPatientMap.has(r.patient.id)) {
+        unknownDobPatientMap.set(r.patient.id, {
+          medicalRecordNo: r.patient.medicalRecordNo || '-',
+          name: r.patient.name || '-',
+          gender
+        });
+      }
       
       const pKey = `${r.patientId}_${icd.id}`;
       const firstDate = firstRecordMap.get(pKey);
@@ -668,6 +899,9 @@ export const getLbkReport = async (req: Request, res: Response) => {
           icdName,
           kasusBaru: 0,
           kasusLama: 0,
+          totalL: 0,
+          totalP: 0,
+          total: 0,
           demografi: {
             '0-7h': { L: 0, P: 0 }, '8-28h': { L: 0, P: 0 }, '1-11b': { L: 0, P: 0 },
             '1-4t': { L: 0, P: 0 }, '5-9t': { L: 0, P: 0 }, '10-14t': { L: 0, P: 0 },
@@ -679,6 +913,9 @@ export const getLbkReport = async (req: Request, res: Response) => {
 
       const item = morbidityMap.get(icdCode);
       if (isBaru) item.kasusBaru++; else item.kasusLama++;
+      if (gender === 'L') { item.totalL++; totalCasesL++; }
+      else { item.totalP++; totalCasesP++; }
+      item.total++;
       if (item.demografi[ageGroup]) {
         item.demografi[ageGroup][gender]++;
       }
@@ -691,28 +928,33 @@ export const getLbkReport = async (req: Request, res: Response) => {
       }
     });
 
+    const totalAllCases = totalCasesL + totalCasesP;
     const morbidityList = Array.from(morbidityMap.values())
-      .sort((a, b) => (b.kasusBaru + b.kasusLama) - (a.kasusBaru + a.kasusLama));
-    const topDiseases = morbidityList.slice(0, 10);
+      .sort((a, b) => b.total - a.total);
+    const topDiseases = morbidityList.slice(0, 10).map((m) => ({
+      ...m,
+      percentage: totalAllCases > 0 ? Number(((m.total / totalAllCases) * 100).toFixed(1)) : 0
+    }));
 
     // Statistik ringkasan
     const totalPatients = patientIds.length;
     const totalDiseases = morbidityList.length;
     const totalKasusBaru = morbidityList.reduce((s: number, m: any) => s + m.kasusBaru, 0);
     const totalKasusLama = morbidityList.reduce((s: number, m: any) => s + m.kasusLama, 0);
+    const unknownDobPatients = Array.from(unknownDobPatientMap.values());
 
     // Ambil info klinik dari database
     const clinicInfo = finalClinicId
       ? await prisma.clinic.findUnique({
           where: { id: finalClinicId },
-          select: { name: true, address: true, phone: true, code: true }
+          select: { name: true, address: true, phone: true, email: true, code: true }
         })
       : null;
 
-    // Ambil site settings untuk nama/kode klinik
+    // Ambil site settings untuk nama/kode/kontak klinik
     const siteSettings = await prisma.siteSetting.findMany({
       where: {
-        key: { in: ['clinic_name', 'clinic_address', 'clinic_code', 'clinic_phone'] },
+        key: { in: ['clinic_name', 'clinic_address', 'clinic_code', 'clinic_phone', 'clinic_email', 'clinic_leader_name', 'clinic_city'] },
         OR: [
           ...(finalClinicId ? [{ clinicId: finalClinicId }] : []),
           { clinicId: null }
@@ -727,6 +969,9 @@ export const getLbkReport = async (req: Request, res: Response) => {
         name: settingMap['clinic_name'] || clinicInfo?.name || 'Klinik Pratama Yasfina',
         address: settingMap['clinic_address'] || clinicInfo?.address || 'VBI BLOK BB2 NO 1',
         phone: settingMap['clinic_phone'] || clinicInfo?.phone || '-',
+        email: settingMap['clinic_email'] || clinicInfo?.email || 'kliniksunat.yasfina@gmail.com',
+        leaderName: settingMap['clinic_leader_name'] || 'Mursid Zaenal',
+        city: settingMap['clinic_city'] || 'Bogor',
         code: settingMap['clinic_code'] || clinicInfo?.code || '-'
       },
       summary: {
@@ -737,6 +982,9 @@ export const getLbkReport = async (req: Request, res: Response) => {
         totalDiseases,
         totalKasusBaru,
         totalKasusLama,
+        totalL: totalCasesL,
+        totalP: totalCasesP,
+        unknownDobCount: unknownDobPatients.length,
         totalBirths: births.length,
         totalDeaths: deaths.length,
         totalReferrals: referralsCount
@@ -745,8 +993,39 @@ export const getLbkReport = async (req: Request, res: Response) => {
         total: totalVisits,
         baru: newVisits,
         lama: oldVisits,
-        rujukan: referralsCount
+        baruL,
+        baruP,
+        lamaL,
+        lamaP,
+        totalL: baruL + lamaL,
+        totalP: baruP + lamaP,
+        rujukan: referralsCount,
+        rujukanInternal,
+        rujukanExternal,
+        byDepartment: visitsByDepartment
       },
+      dentalServices: {
+        totalVisits: dentalVisits,
+        totalProcedures: totalDentalProcedures,
+        topProcedures: topDentalProcedures
+      },
+      labServices: {
+        totalOrders: labOrders.length,
+        completedOrders: completedLabOrders,
+        pendingOrders: labOrders.length - completedLabOrders,
+        totalTests: totalLabTests,
+        topTests: topLabTests
+      },
+      pharmacyServices: {
+        totalPrescriptions: prescriptions.length,
+        dispensed: dispensedRx,
+        pending: prescriptions.length - dispensedRx,
+        totalItems: totalRxItems,
+        racikanItems,
+        nonRacikanItems,
+        externalItems: externalRxItems
+      },
+      unknownDobPatients,
       morbidity: morbidityList,
       topDiseases,
       births,

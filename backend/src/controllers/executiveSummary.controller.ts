@@ -1,7 +1,6 @@
 import { Request, Response } from 'express'
 import { prisma } from '../lib/prisma'
 import { calculateClinicInventoryValuation } from '../utils/inventoryValuation'
-import { ensureClinicInventorySynced } from '../services/inventoryLedger.service'
 import { roundCurrency } from '../utils/currency'
 import { getJakartaDate, getJakartaDateString, getJakartaMonthRange } from '../utils/date'
 
@@ -9,7 +8,6 @@ export const getExecutiveSummary = async (req: Request, res: Response) => {
   try {
     const clinicId = (req as any).clinicId
     const isAdminView = (req as any).isAdminView
-    await ensureClinicInventorySynced(isAdminView ? undefined : clinicId)
     const jakartaTodayStr = getJakartaDateString()
 
     const actualToday = new Date(`${jakartaTodayStr}T00:00:00.000+07:00`)
@@ -391,36 +389,37 @@ export const getExecutiveSummary = async (req: Request, res: Response) => {
     const momPatients = lastMonthPatients > 0 ? ((thisMonthPatients - lastMonthPatients) / lastMonthPatients) * 100 : null
 
     // ─────────────────────────────────────────────────────────────────────
-    // 7. MoM & YoY COMPARISON — 12-month trend
+    // 7. MoM & YoY COMPARISON — 12-month trend (parallelized for speed)
     // ─────────────────────────────────────────────────────────────────────
-    const monthlyTrend = []
-    for (let i = 11; i >= 0; i--) {
-      const mYM = shiftWIBMonth(refYM.year, refYM.month0, -i)
-      const { start: mStart, end: mEnd } = getJakartaMonthRange(mYM.year, mYM.month0)
-      const [rAgg, eAgg, pCount] = await Promise.all([
-        prisma.journalDetail.aggregate({
-          _sum: { credit: true, debit: true },
-          where: { coa: { category: 'REVENUE' }, journalEntry: { date: { gte: mStart, lte: mEnd }, entryType: { not: 'CLOSING' }, ...clinicFilter } },
-        }),
-        prisma.journalDetail.aggregate({
-          _sum: { debit: true, credit: true },
-          where: { coa: { category: 'EXPENSE' }, journalEntry: { date: { gte: mStart, lte: mEnd }, entryType: { not: 'CLOSING' }, ...clinicFilter } },
-        }),
-        prisma.registration.count({
-          where: { registrationDate: { gte: mStart, lte: mEnd }, ...(clinicId && !isAdminView ? { clinicId } : {}) },
-        }),
-      ])
-      const r = (rAgg._sum.credit || 0) - (rAgg._sum.debit || 0)
-      const e = (eAgg._sum.debit || 0) - (eAgg._sum.credit || 0)
-      monthlyTrend.push({
-        label: new Intl.DateTimeFormat('id-ID', { month: 'short', year: '2-digit' }).format(mStart),
-        revenue: Math.round(r),
-        expense: Math.round(e),
-        profit: Math.round(r - e),
-        patients: pCount,
-        margin: r > 0 ? Math.round(((r - e) / r) * 100) : 0,
+    const monthlyTrend = await Promise.all(
+      Array.from({ length: 12 }, (_, idx) => 11 - idx).map(async (i) => {
+        const mYM = shiftWIBMonth(refYM.year, refYM.month0, -i)
+        const { start: mStart, end: mEnd } = getJakartaMonthRange(mYM.year, mYM.month0)
+        const [rAgg, eAgg, pCount] = await Promise.all([
+          prisma.journalDetail.aggregate({
+            _sum: { credit: true, debit: true },
+            where: { coa: { category: 'REVENUE' }, journalEntry: { date: { gte: mStart, lte: mEnd }, entryType: { not: 'CLOSING' }, ...clinicFilter } },
+          }),
+          prisma.journalDetail.aggregate({
+            _sum: { debit: true, credit: true },
+            where: { coa: { category: 'EXPENSE' }, journalEntry: { date: { gte: mStart, lte: mEnd }, entryType: { not: 'CLOSING' }, ...clinicFilter } },
+          }),
+          prisma.registration.count({
+            where: { registrationDate: { gte: mStart, lte: mEnd }, ...(clinicId && !isAdminView ? { clinicId } : {}) },
+          }),
+        ])
+        const r = (rAgg._sum.credit || 0) - (rAgg._sum.debit || 0)
+        const e = (eAgg._sum.debit || 0) - (eAgg._sum.credit || 0)
+        return {
+          label: new Intl.DateTimeFormat('id-ID', { month: 'short', year: '2-digit' }).format(mStart),
+          revenue: Math.round(r),
+          expense: Math.round(e),
+          profit: Math.round(r - e),
+          patients: pCount,
+          margin: r > 0 ? Math.round(((r - e) / r) * 100) : 0,
+        }
       })
-    }
+    )
 
     // ─────────────────────────────────────────────────────────────────────
     // 8. BRANCH PERFORMANCE RANKING

@@ -3,6 +3,7 @@ import { prisma } from '../lib/prisma'
 import { AccountCategory } from '@prisma/client'
 import { parseLocalDate, toWIBDate, getJakartaDateRef } from '../utils/date'
 import { roundCurrency, isJournalBalanced } from '../utils/currency'
+import { assertSufficientCashBalance, InsufficientBalanceError } from '../utils/cashBalanceGuard'
 import { calculateClinicInventoryValuation } from '../utils/inventoryValuation'
 import { ensureClinicInventorySynced } from '../services/inventoryLedger.service'
 
@@ -18,7 +19,6 @@ export const getTrialBalance = async (req: Request, res: Response) => {
     // If admin and no clinicId provided, show consolidated (null targetClinicId)
     // Otherwise, force currentClinicId or provided clinicId
     const targetClinicId = clinicId ? String(clinicId) : (isAdminView ? undefined : currentClinicId)
-    await ensureClinicInventorySynced(targetClinicId)
     
     let targetDate = parseLocalDate(String(date || ''), true)
 
@@ -263,7 +263,6 @@ export const getBalanceSheet = async (req: Request, res: Response) => {
     const currentClinicId = (req as any).clinicId
     const isAdminView = (req as any).isAdminView
     const targetClinicId = clinicId ? String(clinicId) : (isAdminView ? undefined : currentClinicId)
-    await ensureClinicInventorySynced(targetClinicId)
     
     let targetDate = parseLocalDate(String(date || ''), true)
 
@@ -618,6 +617,18 @@ export const createJournalEntry = async (req: Request, res: Response) => {
       return res.status(400).json({ message: `Jurnal tidak seimbang (D: ${balanceCheck.debit}, K: ${balanceCheck.credit}). Selisih: ${balanceCheck.diff}` })
     }
 
+    // Validasi saldo Kas/Bank untuk setiap pengurangan (Kredit) pada jurnal manual
+    const creditByCoa = new Map<string, number>()
+    for (const d of details) {
+      const creditVal = roundCurrency(Number(d.credit) || 0) - roundCurrency(Number(d.debit) || 0)
+      if (creditVal > 0 && d.coaId) {
+        creditByCoa.set(d.coaId, roundCurrency((creditByCoa.get(d.coaId) || 0) + creditVal))
+      }
+    }
+    for (const [coaId, netOut] of creditByCoa.entries()) {
+      await assertSufficientCashBalance(prisma, coaId, netOut, targetClinicId)
+    }
+
     const journal = await prisma.journalEntry.create({
       data: {
         date: parseLocalDate(String(date)),
@@ -637,8 +648,8 @@ export const createJournalEntry = async (req: Request, res: Response) => {
     })
 
     res.status(201).json(journal)
-  } catch (e) {
-    res.status(500).json({ message: (e as Error).message })
+  } catch (e: any) {
+    res.status(e instanceof InsufficientBalanceError ? 400 : 500).json({ message: e.message })
   }
 }
 

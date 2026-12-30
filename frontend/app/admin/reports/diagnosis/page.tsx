@@ -1,16 +1,14 @@
 'use client'
 
 import { useState, useEffect } from 'react'
-import { motion, AnimatePresence } from 'framer-motion'
-import { FiFileText, FiCalendar, FiSearch, FiPrinter, FiDownload, FiActivity, FiFilter } from 'react-icons/fi'
+import { motion } from 'framer-motion'
+import { FiCalendar, FiSearch, FiPrinter, FiDownload, FiActivity, FiFilter, FiFileText, FiRefreshCw } from 'react-icons/fi'
 import { useAuthStore } from '@/lib/store/useAuthStore'
 import api from '@/lib/api'
 import toast from 'react-hot-toast'
 import jsPDF from 'jspdf'
-import 'jspdf-autotable'
-
-// Utilities
-const formatCurrency = (val: number) => new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR' }).format(val || 0)
+import autoTable from 'jspdf-autotable'
+import * as XLSX from 'xlsx'
 
 const formatYMD = (date: Date) => {
   const y = date.getFullYear()
@@ -24,17 +22,18 @@ const firstDay = new Date(today.getFullYear(), today.getMonth(), 1)
 
 export default function DiagnosisReportPage() {
   const { user, activeClinicId } = useAuthStore()
+  const activeClinic = user?.clinics?.find((c) => c.id === activeClinicId) || user?.clinics?.[0]
+  const clinicName = activeClinic?.name || 'Klinik Yasfina'
 
-  // State
   const [data, setData] = useState<any[]>([])
+  const [totalRecords, setTotalRecords] = useState(0)
   const [loading, setLoading] = useState(true)
+  const [exporting, setExporting] = useState(false)
 
-  // Filters
   const [startDate, setStartDate] = useState(formatYMD(firstDay))
   const [endDate, setEndDate] = useState(formatYMD(today))
   const [search, setSearch] = useState('')
 
-  // Pagination
   const [page, setPage] = useState(1)
   const [totalPages, setTotalPages] = useState(1)
   const limit = 20
@@ -56,12 +55,13 @@ export default function DiagnosisReportPage() {
           clinicId: activeClinicId,
           search: search || undefined,
           page: currentPage,
-          limit
-        }
+          limit,
+        },
       })
       setData(res.data.data || res.data)
       if (res.data.meta) {
         setTotalPages(res.data.meta.totalPages)
+        setTotalRecords(res.data.meta.total)
       }
     } catch (error: any) {
       console.error(error)
@@ -69,6 +69,19 @@ export default function DiagnosisReportPage() {
     } finally {
       setLoading(false)
     }
+  }
+
+  // Fetch ALL filtered rows (without pagination) for Excel/PDF exports
+  const fetchAllFiltered = async (): Promise<any[]> => {
+    const res = await api.get('/reports/diagnosis', {
+      params: {
+        startDate,
+        endDate,
+        clinicId: activeClinicId,
+        search: search || undefined,
+      },
+    })
+    return Array.isArray(res.data) ? res.data : res.data?.data || []
   }
 
   const handleFilter = () => {
@@ -80,39 +93,140 @@ export default function DiagnosisReportPage() {
     window.print()
   }
 
-  const handleExportPdf = () => {
-    if (!data.length) return toast.error('Tidak ada data untuk diexport')
-    
-    const doc = new jsPDF()
-    doc.setFontSize(14)
-    doc.text('Laporan Diagnosa Pasien', 14, 15)
-    
-    doc.setFontSize(10)
-    doc.text(`Periode: ${startDate} s/d ${endDate}`, 14, 22)
-    doc.text(`Klinik ID: ${activeClinicId}`, 14, 27)
+  const handleExportExcel = async () => {
+    try {
+      setExporting(true)
+      const rows = await fetchAllFiltered()
+      if (!rows.length) {
+        toast.error('Tidak ada data untuk diexport')
+        return
+      }
+      const wsData = rows.map((item, idx) => ({
+        No: idx + 1,
+        Tanggal: new Date(item.recordDate).toLocaleDateString('id-ID'),
+        'No. RM': item.patientMRN,
+        'Nama Pasien': item.patientName,
+        'L/P': item.patientGender,
+        'Umur (Thn)': item.patientAge ?? '-',
+        Dokter: item.doctorName,
+        Diagnosa: item.diagnosis,
+        'Kode ICD-10': item.icd10Code || '-',
+        'Nama ICD-10': item.icd10Name || '-',
+      }))
+      const ws = XLSX.utils.json_to_sheet(wsData)
+      ws['!cols'] = [
+        { wch: 5 }, { wch: 12 }, { wch: 18 }, { wch: 26 }, { wch: 6 },
+        { wch: 11 }, { wch: 22 }, { wch: 34 }, { wch: 14 }, { wch: 34 },
+      ]
+      const wb = XLSX.utils.book_new()
+      XLSX.utils.book_append_sheet(wb, ws, 'Laporan_Diagnosa')
+      XLSX.writeFile(wb, `Laporan_Diagnosa_${clinicName.replace(/\s+/g, '_')}_${startDate}_${endDate}.xlsx`)
+      toast.success(`Berhasil export ${rows.length} baris ke Excel!`)
+    } catch {
+      toast.error('Gagal mengexport Excel')
+    } finally {
+      setExporting(false)
+    }
+  }
 
-    const tableColumn = ["Tanggal", "No. MR", "Nama Pasien", "L/P", "Umur", "Dokter", "Diagnosa", "ICD-10"]
-    const tableRows = data.map(item => [
-      new Date(item.recordDate).toLocaleDateString('id-ID'),
-      item.patientMRN,
-      item.patientName,
-      item.patientGender,
-      item.patientAge ? `${item.patientAge} Thn` : '-',
-      item.doctorName,
-      item.diagnosis,
-      item.icd10Code ? `${item.icd10Code} - ${item.icd10Name}` : '-'
-    ])
+  const handleExportPdf = async () => {
+    try {
+      setExporting(true)
+      const rows = await fetchAllFiltered()
+      if (!rows.length) {
+        toast.error('Tidak ada data untuk diexport')
+        return
+      }
 
-    ;(doc as any).autoTable({
-      head: [tableColumn],
-      body: tableRows,
-      startY: 35,
-      theme: 'grid',
-      styles: { fontSize: 8 },
-      headStyles: { fillColor: [14, 165, 233] }
-    })
+      const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' })
+      const pageW = doc.internal.pageSize.getWidth()
 
-    doc.save(`Laporan_Diagnosa_${startDate}_${endDate}.pdf`)
+      // Try loading Plus Jakarta Sans font
+      let fontName = 'helvetica'
+      try {
+        const toB64 = async (url: string) => {
+          const r = await fetch(url)
+          if (!r.ok) throw new Error('font missing')
+          const buf = new Uint8Array(await r.arrayBuffer())
+          let bin = ''
+          for (let i = 0; i < buf.length; i += 0x8000) {
+            bin += String.fromCharCode(...buf.subarray(i, i + 0x8000))
+          }
+          return btoa(bin)
+        }
+        const [reg, bold] = await Promise.all([
+          toB64('/fonts/PlusJakartaSans-Regular.ttf'),
+          toB64('/fonts/PlusJakartaSans-Bold.ttf'),
+        ])
+        doc.addFileToVFS('PlusJakartaSans-Regular.ttf', reg)
+        doc.addFont('PlusJakartaSans-Regular.ttf', 'PlusJakartaSans', 'normal')
+        doc.addFileToVFS('PlusJakartaSans-Bold.ttf', bold)
+        doc.addFont('PlusJakartaSans-Bold.ttf', 'PlusJakartaSans', 'bold')
+        fontName = 'PlusJakartaSans'
+      } catch {
+        fontName = 'helvetica'
+      }
+
+      doc.setFillColor(15, 41, 66)
+      doc.rect(0, 0, pageW, 2.5, 'F')
+      doc.setFont(fontName, 'bold')
+      doc.setFontSize(13)
+      doc.setTextColor(15, 41, 66)
+      doc.text('LAPORAN DIAGNOSA PASIEN', 14, 13)
+      doc.setFont(fontName, 'normal')
+      doc.setFontSize(8.5)
+      doc.setTextColor(71, 85, 105)
+      doc.text(`${clinicName}  •  Periode: ${startDate} s/d ${endDate}  •  Total: ${rows.length} rekam medis`, 14, 19)
+      if (search.trim()) {
+        doc.text(`Filter pencarian: "${search.trim()}"`, 14, 24)
+      }
+
+      autoTable(doc, {
+        startY: search.trim() ? 28 : 24,
+        margin: { left: 14, right: 14, bottom: 14 },
+        head: [['No', 'Tanggal', 'No. RM', 'Nama Pasien', 'L/P', 'Umur', 'Dokter', 'Diagnosa', 'ICD-10']],
+        body: rows.map((item, idx) => [
+          String(idx + 1),
+          new Date(item.recordDate).toLocaleDateString('id-ID'),
+          item.patientMRN,
+          item.patientName,
+          item.patientGender,
+          item.patientAge !== null && item.patientAge !== undefined ? `${item.patientAge} Thn` : '-',
+          item.doctorName,
+          item.diagnosis,
+          item.icd10Code ? `${item.icd10Code}${item.icd10Name ? ` - ${item.icd10Name}` : ''}` : '-',
+        ]),
+        theme: 'grid',
+        styles: { font: fontName, fontSize: 7, cellPadding: 2, textColor: [15, 23, 42] },
+        headStyles: { font: fontName, fillColor: [30, 58, 95], textColor: [255, 255, 255], fontStyle: 'bold' },
+        alternateRowStyles: { fillColor: [248, 250, 252] },
+        columnStyles: {
+          0: { halign: 'center', cellWidth: 9 },
+          1: { halign: 'center', cellWidth: 20 },
+          2: { cellWidth: 28 },
+          4: { halign: 'center', cellWidth: 10 },
+          5: { halign: 'center', cellWidth: 16 },
+        },
+      })
+
+      const totalPagesPdf = (doc.internal as any).getNumberOfPages()
+      const pageH = doc.internal.pageSize.getHeight()
+      for (let i = 1; i <= totalPagesPdf; i++) {
+        doc.setPage(i)
+        doc.setFont(fontName, 'normal')
+        doc.setFontSize(6.5)
+        doc.setTextColor(100, 116, 139)
+        doc.text(`Dicetak: ${new Date().toLocaleString('id-ID')}  |  ${clinicName}`, 14, pageH - 6)
+        doc.text(`Halaman ${i} dari ${totalPagesPdf}`, pageW - 14, pageH - 6, { align: 'right' })
+      }
+
+      doc.save(`Laporan_Diagnosa_${clinicName.replace(/\s+/g, '_')}_${startDate}_${endDate}.pdf`)
+      toast.success(`PDF berhasil diunduh (${rows.length} baris)!`)
+    } catch {
+      toast.error('Gagal mengexport PDF')
+    } finally {
+      setExporting(false)
+    }
   }
 
   return (
@@ -125,16 +239,29 @@ export default function DiagnosisReportPage() {
           </div>
           <div>
             <h1 className="text-2xl font-black text-gray-900 tracking-tight">Laporan Diagnosa Pasien</h1>
-            <p className="text-sm font-medium text-gray-500 mt-1">Daftar rekam medis dan diagnosa penyakit pasien</p>
+            <p className="text-sm font-medium text-gray-500 mt-1">
+              {clinicName} • {totalRecords} rekam medis ditemukan
+            </p>
           </div>
         </div>
 
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
+          <button
+            onClick={handleExportExcel}
+            disabled={exporting}
+            className="px-4 py-2 bg-emerald-600 text-white font-bold rounded-xl hover:bg-emerald-700 transition-colors flex items-center gap-2 text-sm shadow-sm disabled:opacity-50"
+          >
+            {exporting ? <FiRefreshCw className="w-4 h-4 animate-spin" /> : <FiFileText className="w-4 h-4" />} Excel
+          </button>
           <button onClick={handlePrint} className="px-4 py-2 bg-gray-50 text-gray-700 font-bold rounded-xl hover:bg-gray-100 transition-colors flex items-center gap-2 text-sm shadow-sm border border-gray-200">
             <FiPrinter className="w-4 h-4" /> Print
           </button>
-          <button onClick={handleExportPdf} className="px-4 py-2 bg-blue-600 text-white font-bold rounded-xl hover:bg-blue-700 transition-colors flex items-center gap-2 text-sm shadow-lg shadow-blue-600/20">
-            <FiDownload className="w-4 h-4" /> PDF
+          <button
+            onClick={handleExportPdf}
+            disabled={exporting}
+            className="px-4 py-2 bg-[#0F2942] text-white font-bold rounded-xl hover:bg-[#1E3A5F] transition-colors flex items-center gap-2 text-sm shadow-lg disabled:opacity-50"
+          >
+            {exporting ? <FiRefreshCw className="w-4 h-4 animate-spin" /> : <FiDownload className="w-4 h-4" />} PDF
           </button>
         </div>
       </div>
@@ -145,7 +272,7 @@ export default function DiagnosisReportPage() {
           <FiFilter className="text-blue-500" />
           <h2 className="text-sm font-black text-gray-900 uppercase tracking-widest">Filter Laporan</h2>
         </div>
-        
+
         <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
           <div>
             <label className="text-[10px] font-black text-gray-400 uppercase tracking-widest mb-2 block">Tanggal Mulai</label>
@@ -197,10 +324,11 @@ export default function DiagnosisReportPage() {
         </div>
       </div>
 
-      {/* PRINT HEADER - Visible only on Print */}
+      {/* PRINT HEADER */}
       <div className="hidden print:block mb-6">
         <h1 className="text-2xl font-bold text-center">Laporan Diagnosa Pasien</h1>
-        <p className="text-sm text-center mt-2">Periode: {new Date(startDate).toLocaleDateString('id-ID')} s/d {new Date(endDate).toLocaleDateString('id-ID')}</p>
+        <p className="text-sm text-center mt-1">{clinicName}</p>
+        <p className="text-xs text-center mt-1">Periode: {new Date(startDate).toLocaleDateString('id-ID')} s/d {new Date(endDate).toLocaleDateString('id-ID')}</p>
       </div>
 
       {/* TABLE DATA */}
@@ -235,11 +363,11 @@ export default function DiagnosisReportPage() {
                 </tr>
               ) : (
                 data.map((item, idx) => (
-                  <motion.tr 
+                  <motion.tr
                     initial={{ opacity: 0, y: 10 }}
                     animate={{ opacity: 1, y: 0 }}
-                    transition={{ delay: idx * 0.05 }}
-                    key={item.id} 
+                    transition={{ delay: idx * 0.02 }}
+                    key={item.id}
                     className="hover:bg-gray-50/50 transition-colors group print:text-sm"
                   >
                     <td className="px-6 py-4 whitespace-nowrap">
@@ -255,7 +383,7 @@ export default function DiagnosisReportPage() {
                     <td className="px-6 py-4">
                       <p className="text-sm font-bold text-gray-900 leading-tight print:font-normal">{item.patientName}</p>
                       <p className="text-[10px] font-medium text-gray-500 mt-0.5 print:hidden">
-                        {item.patientGender} • {item.patientAge ? `${item.patientAge} Thn` : '-'}
+                        {item.patientGender} • {item.patientAge !== null && item.patientAge !== undefined ? `${item.patientAge} Thn` : '-'}
                       </p>
                     </td>
                     <td className="px-6 py-4">
@@ -291,28 +419,26 @@ export default function DiagnosisReportPage() {
         <div className="flex justify-between items-center bg-white p-4 rounded-[2rem] shadow-sm border border-gray-100 print:hidden mt-4">
           <button
             onClick={() => {
-              const p = page - 1;
-              setPage(p);
-              fetchData(p);
+              const p = page - 1
+              setPage(p)
+              fetchData(p)
             }}
             disabled={page === 1}
             className="px-4 py-2 bg-gray-50 text-gray-700 font-bold rounded-xl hover:bg-gray-100 transition-colors flex items-center gap-2 text-sm shadow-sm border border-gray-200 disabled:opacity-50"
           >
             Sebelumnya
           </button>
-          <span className="text-sm font-bold text-gray-600">
-            Halaman {page} dari {totalPages}
-          </span>
+          <span className="text-xs font-bold text-gray-500">Halaman {page} dari {totalPages}</span>
           <button
             onClick={() => {
-              const p = page + 1;
-              setPage(p);
-              fetchData(p);
+              const p = page + 1
+              setPage(p)
+              fetchData(p)
             }}
             disabled={page === totalPages}
             className="px-4 py-2 bg-gray-50 text-gray-700 font-bold rounded-xl hover:bg-gray-100 transition-colors flex items-center gap-2 text-sm shadow-sm border border-gray-200 disabled:opacity-50"
           >
-            Selanjutnya
+            Berikutnya
           </button>
         </div>
       )}

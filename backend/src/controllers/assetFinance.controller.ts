@@ -19,6 +19,12 @@
 
 import { Request, Response } from 'express'
 import { prisma } from '../lib/prisma'
+import { roundCurrency } from '../utils/currency'
+import {
+  calcMonthlyDepreciation as calcMonthlyDepShared,
+  getPeriodEndDate,
+  runMonthlyDepreciation,
+} from '../services/assetDepreciation.service'
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -138,9 +144,10 @@ export const depreciateAsset = async (req: Request, res: Response) => {
 
     if (!accumDepCoa) throw new Error('COA Akumulasi Penyusutan (1-2102) tidak ditemukan')
 
-    // Tanggal jurnal: akhir bulan periode
-    const [year, month] = period.split('-').map(Number)
-    const journalDate = new Date(year, month, 0) // hari terakhir bulan
+    // Tanggal jurnal: akhir bulan periode (WIB-safe)
+    const journalDate = getPeriodEndDate(period)
+
+    const cleanDepAmount = roundCurrency(depAmount)
 
     const result = await prisma.$transaction(async (tx) => {
       // Buat jurnal penyusutan
@@ -155,14 +162,14 @@ export const depreciateAsset = async (req: Request, res: Response) => {
             create: [
               {
                 coaId: depExpenseCoa.id,
-                debit: depAmount,
+                debit: cleanDepAmount,
                 credit: 0,
                 description: `Beban Penyusutan ${asset.assetName} - ${period}`,
               },
               {
                 coaId: accumDepCoa.id,
                 debit: 0,
-                credit: depAmount,
+                credit: cleanDepAmount,
                 description: `Akumulasi Penyusutan ${asset.assetName} - ${period}`,
               },
             ],
@@ -171,8 +178,8 @@ export const depreciateAsset = async (req: Request, res: Response) => {
       })
 
       // Update asset: totalDepreciated dan currentValue
-      const newTotalDepreciated = asset.totalDepreciated + depAmount
-      const newCurrentValue = asset.purchasePrice - newTotalDepreciated
+      const newTotalDepreciated = roundCurrency(asset.totalDepreciated + cleanDepAmount)
+      const newCurrentValue = Math.max(0, roundCurrency(asset.purchasePrice - newTotalDepreciated))
 
       await tx.asset.update({
         where: { id },
@@ -182,7 +189,7 @@ export const depreciateAsset = async (req: Request, res: Response) => {
         },
       })
 
-      return { journal, depAmount, newCurrentValue, newTotalDepreciated }
+      return { journal, depAmount: cleanDepAmount, newCurrentValue, newTotalDepreciated }
     })
 
     res.status(201).json({
@@ -220,89 +227,8 @@ export const depreciateAllAssets = async (req: Request, res: Response) => {
       return res.status(400).json({ message: 'period wajib diisi format YYYY-MM' })
     }
 
-    const assets = await prisma.asset.findMany({
-      where: {
-        status: 'active',
-        ...(targetClinicId ? { clinicId: targetClinicId } : {}),
-        purchasePrice: { gt: 0 },
-      },
-    })
-
-    const results = { synced: 0, skipped: 0, errors: [] as string[] }
-
-    for (const asset of assets) {
-      const purchasePeriod = `${asset.purchaseDate.getFullYear()}-${String(asset.purchaseDate.getMonth() + 1).padStart(2, '0')}`
-      if (purchasePeriod > period) { results.skipped++; continue }
-
-      const referenceNo = `DEP-${asset.assetCode}-${period}`
-      const existing = await prisma.journalEntry.findFirst({ where: { referenceNo } })
-      if (existing) { results.skipped++; continue }
-
-      const bookValue = asset.purchasePrice - asset.totalDepreciated
-      if (bookValue <= asset.salvageValue) { results.skipped++; continue }
-
-      try {
-        const assetClinicId = asset.clinicId || currentClinicId
-        const depExpenseCoa = await resolveCoa('DEPRECIATION_EXPENSE', '6-1501', assetClinicId)
-        const accumDepCoa = asset.coaAccumDepId
-          ? await prisma.chartOfAccount.findUnique({ where: { id: asset.coaAccumDepId } })
-          : await resolveCoa('ACCUM_DEPRECIATION', '1-2102', assetClinicId)
-
-        if (!accumDepCoa) throw new Error('COA Akumulasi Penyusutan tidak ditemukan')
-
-        const monthlyDep = calcMonthlyDepreciation({
-          purchasePrice: asset.purchasePrice,
-          salvageValue: asset.salvageValue,
-          usefulLifeYears: asset.usefulLifeYears,
-          depreciationMethod: asset.depreciationMethod,
-          totalDepreciated: asset.totalDepreciated,
-        })
-        const maxDep = bookValue - asset.salvageValue
-        const depAmount = Math.min(monthlyDep, maxDep)
-        if (depAmount <= 0) { results.skipped++; continue }
-
-        const [year, month] = period.split('-').map(Number)
-        const journalDate = new Date(year, month, 0)
-
-        await prisma.$transaction(async (tx) => {
-          await tx.journalEntry.create({
-            data: {
-              date: journalDate,
-              description: `Penyusutan ${period}: ${asset.assetName} (${asset.assetCode})`,
-              referenceNo,
-              entryType: 'SYSTEM',
-              clinicId: assetClinicId,
-              details: {
-                create: [
-                  { coaId: depExpenseCoa.id, debit: depAmount, credit: 0, description: `Beban Penyusutan ${asset.assetName}` },
-                  { coaId: accumDepCoa.id, debit: 0, credit: depAmount, description: `Akumulasi Penyusutan ${asset.assetName}` },
-                ],
-              },
-            },
-          })
-          await tx.asset.update({
-            where: { id: asset.id },
-            data: {
-              totalDepreciated: asset.totalDepreciated + depAmount,
-              currentValue: asset.purchasePrice - (asset.totalDepreciated + depAmount),
-            },
-          })
-        })
-        results.synced++
-      } catch (err: any) {
-        results.errors.push(`${asset.assetCode}: ${err.message}`)
-      }
-    }
-
-    res.json({
-      success: true,
-      period,
-      total: assets.length,
-      synced: results.synced,
-      skipped: results.skipped,
-      errorCount: results.errors.length,
-      errors: results.errors.slice(0, 10),
-    })
+    const result = await runMonthlyDepreciation(period, targetClinicId)
+    res.json(result)
   } catch (err: any) {
     res.status(500).json({ message: err.message })
   }

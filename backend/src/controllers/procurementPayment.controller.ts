@@ -18,6 +18,7 @@
 
 import { Request, Response } from 'express'
 import { prisma } from '../lib/prisma'
+import { assertSufficientCashBalance, InsufficientBalanceError } from '../utils/cashBalanceGuard'
 import path from 'path'
 import fs from 'fs'
 
@@ -118,6 +119,9 @@ export const payProcurement = async (req: Request, res: Response) => {
         cashBankCoa = bank.coa
       }
 
+      // Validasi saldo Kas/Bank mencukupi sebelum pelunasan hutang supplier
+      await assertSufficientCashBalance(tx, cashBankCoa.id, payAmount, clinicId, { forceCheck: true })
+
       // 3. Generate payment number
       const count = await tx.procurementPayment.count()
       const paymentNo = `PPAY-${Date.now()}-${(count + 1).toString().padStart(3, '0')}`
@@ -200,7 +204,7 @@ export const payProcurement = async (req: Request, res: Response) => {
       fs.unlink(filePath, () => {})
     }
     console.error('[ProcurementPayment] payProcurement error:', err)
-    res.status(500).json({ message: err.message })
+    res.status(err instanceof InsufficientBalanceError ? 400 : 500).json({ message: err.message })
   }
 }
 
@@ -371,6 +375,9 @@ export const receiveCash = async (req: Request, res: Response) => {
 
       const apCoa = await resolveCoa('ACCOUNTS_PAYABLE', '2-1101', clinicId)
 
+      // Validasi saldo Kas/Bank mencukupi sebelum pelunasan pembelian tunai
+      await assertSufficientCashBalance(tx, cashBankCoa.id, totalValue, clinicId, { forceCheck: true })
+
       const journal = await tx.journalEntry.create({
         data: {
           date: toWIBDate(),
@@ -442,7 +449,7 @@ export const receiveCash = async (req: Request, res: Response) => {
       fs.unlink(filePath, () => {})
     }
     console.error('[ProcurementPayment] receiveCash error:', err)
-    res.status(500).json({ message: err.message })
+    res.status(err instanceof InsufficientBalanceError ? 400 : 500).json({ message: err.message })
   }
 }
 

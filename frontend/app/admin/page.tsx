@@ -1,18 +1,17 @@
 'use client'
 
-import { useEffect } from 'react'
+import { useEffect, useState, useCallback, useMemo } from 'react'
 import { useRouter } from 'next/navigation'
 import Link from 'next/link'
-import { useState, useCallback } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import api from '@/lib/api'
 import {
   FiUsers, FiCalendar, FiPlus, FiChevronRight,
   FiRefreshCw, FiDollarSign, FiBox, FiShield,
-  FiAlertTriangle, FiPackage, FiTool, FiFileText,
+  FiAlertTriangle, FiPackage, FiFileText,
   FiTrendingUp, FiTrendingDown, FiActivity, FiClock,
   FiUserPlus, FiCheckCircle, FiAlertCircle, FiArrowRight, FiLock,
-  FiSettings, FiDatabase, FiFolder, FiCreditCard, FiHome, FiLayers, FiBriefcase, FiPocket, FiBookOpen, FiShoppingBag
+  FiDatabase, FiCreditCard, FiBookOpen, FiShoppingBag, FiBarChart2, FiTool
 } from 'react-icons/fi'
 import {
   XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer,
@@ -20,27 +19,70 @@ import {
 } from 'recharts'
 import { useAuthStore } from '@/lib/store/useAuthStore'
 import { format } from 'date-fns'
-import { id } from 'date-fns/locale'
+import { id as localeId } from 'date-fns/locale'
 import { ALL_MENU_GROUPS } from '@/lib/menuConfig'
 
-const BRANCH_COLORS = ['#6366f1', '#0ea5e9', '#10b981', '#f59e0b', '#f43f5e', '#8b5cf6']
+const BRANCH_COLORS = ['#4f46e5', '#0284c7', '#059669', '#d97706', '#e11d48', '#7c3aed']
+
 const STAT_CONFIG = [
-  { icon: FiUsers,     color: 'text-indigo-500', bg: 'bg-indigo-50',  border: 'border-indigo-100' },
-  { icon: FiDollarSign,color: 'text-emerald-500',bg: 'bg-emerald-50', border: 'border-emerald-100' },
-  { icon: FiShield,    color: 'text-sky-500',    bg: 'bg-sky-50',     border: 'border-sky-100' },
-  { icon: FiBox,       color: 'text-amber-500',  bg: 'bg-amber-50',   border: 'border-amber-100' },
+  { icon: FiUsers,      color: 'text-indigo-600',  bg: 'bg-indigo-50',  border: 'border-indigo-100',  bar: 'bg-indigo-600' },
+  { icon: FiDollarSign, color: 'text-emerald-600', bg: 'bg-emerald-50', border: 'border-emerald-100', bar: 'bg-emerald-600' },
+  { icon: FiShield,     color: 'text-sky-600',     bg: 'bg-sky-50',     border: 'border-sky-100',     bar: 'bg-sky-600' },
+  { icon: FiBox,        color: 'text-amber-600',   bg: 'bg-amber-50',   border: 'border-amber-100',   bar: 'bg-amber-600' },
 ]
+
+function formatRupiah(value: number | string | null | undefined): string {
+  const num = Number(value) || 0
+  return `Rp ${Math.round(num).toLocaleString('id-ID')}`
+}
+
+function formatAxisCompact(val: number): string {
+  const abs = Math.abs(val)
+  const sign = val < 0 ? '-' : ''
+  if (abs >= 1_000_000_000) return `${sign}${(abs / 1_000_000_000).toFixed(1)}M`
+  if (abs >= 1_000_000) return `${sign}${(abs / 1_000_000).toFixed(abs >= 10_000_000 ? 0 : 1)}jt`
+  if (abs >= 1_000) return `${sign}${(abs / 1_000).toFixed(0)}rb`
+  return `${val}`
+}
+
+function formatStatusLabel(status: string): { label: string; className: string } {
+  const key = (status || '').toLowerCase()
+  const map: Record<string, { label: string; className: string }> = {
+    completed:   { label: 'Selesai',    className: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+    in_progress: { label: 'Dilayani',   className: 'bg-sky-50 text-sky-700 border-sky-200' },
+    waiting:     { label: 'Menunggu',   className: 'bg-amber-50 text-amber-700 border-amber-200' },
+    cancelled:   { label: 'Dibatalkan', className: 'bg-rose-50 text-rose-700 border-rose-200' },
+  }
+  return map[key] || { label: status || '-', className: 'bg-slate-100 text-slate-600 border-slate-200' }
+}
+
+function formatVisitBadge(visitType: string): { label: string; className: string } {
+  const key = (visitType || '').toLowerCase()
+  const map: Record<string, { label: string; className: string }> = {
+    bpjs:        { label: 'BPJS',        className: 'bg-blue-50 text-blue-700 border-blue-100' },
+    umum:        { label: 'Umum',        className: 'bg-indigo-50 text-indigo-700 border-indigo-100' },
+    asuransi:    { label: 'Asuransi',    className: 'bg-violet-50 text-violet-700 border-violet-100' },
+    appointment: { label: 'Appointment', className: 'bg-purple-50 text-purple-700 border-purple-100' },
+    walkin:      { label: 'Walk-in',     className: 'bg-teal-50 text-teal-700 border-teal-100' },
+    'walk-in':   { label: 'Walk-in',     className: 'bg-teal-50 text-teal-700 border-teal-100' },
+  }
+  return map[key] || { label: visitType || 'Umum', className: 'bg-slate-50 text-slate-600 border-slate-200' }
+}
 
 function TrendBadge({ trend }: { trend: string | null }) {
   if (!trend) return null
   const isPos = trend.startsWith('+') || trend === 'Laba'
   const isNeg = trend.startsWith('-') || trend === 'Rugi'
   return (
-    <span className={`inline-flex items-center gap-0.5 text-[10px] font-bold px-2 py-0.5 rounded-lg ${
-      isPos ? 'bg-emerald-50 text-emerald-600' : isNeg ? 'bg-rose-50 text-rose-500' : 'bg-gray-100 text-gray-500'
+    <span className={`inline-flex items-center gap-1 text-[11px] font-bold px-2 py-0.5 rounded-full border ${
+      isPos
+        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+        : isNeg
+          ? 'bg-rose-50 text-rose-700 border-rose-200'
+          : 'bg-slate-100 text-slate-600 border-slate-200'
     }`}>
-      {isPos && <FiTrendingUp className="w-2.5 h-2.5" />}
-      {isNeg && <FiTrendingDown className="w-2.5 h-2.5" />}
+      {isPos && <FiTrendingUp className="w-3 h-3" />}
+      {isNeg && <FiTrendingDown className="w-3 h-3" />}
       {trend}
     </span>
   )
@@ -50,156 +92,177 @@ function StatCard({ stat, index, isClient }: { stat: any; index: number; isClien
   const cfg = STAT_CONFIG[index] || STAT_CONFIG[0]
   const Icon = cfg.icon
   const isCurrency = index === 1 || index === 2
+
   return (
     <motion.div
-      initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }}
-      transition={{ delay: index * 0.07 }}
-      className="bg-white rounded-2xl border border-gray-100 shadow-sm p-5 hover:shadow-md transition-all flex flex-col gap-4"
+      initial={{ opacity: 0, y: 12 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ delay: index * 0.05 }}
+      className="bg-white rounded-2xl border border-slate-200/80 shadow-sm hover:shadow-md transition-all flex flex-col overflow-hidden"
     >
-      <div className="flex items-start justify-between">
-        <div className={`w-9 h-9 ${cfg.bg} ${cfg.border} border rounded-xl flex items-center justify-center`}>
-          <Icon className={`w-4 h-4 ${cfg.color}`} />
+      <div className={`h-1 w-full ${cfg.bar}`} />
+      <div className="p-5 flex flex-col gap-4 flex-1">
+        <div className="flex items-start justify-between gap-2">
+          <div className={`w-10 h-10 ${cfg.bg} ${cfg.border} border rounded-xl flex items-center justify-center flex-shrink-0`}>
+            <Icon className={`w-5 h-5 ${cfg.color}`} />
+          </div>
+          <TrendBadge trend={stat.trend} />
         </div>
-        <TrendBadge trend={stat.trend} />
-      </div>
-      <div>
-        <p className="text-lg font-black text-gray-900 leading-none">
-          {isCurrency ? 'Rp ' : ''}{stat.value}
-        </p>
-        <p className="text-[9px] font-bold text-gray-400 uppercase tracking-widest mt-1">{stat.label}</p>
-        {stat.trendLabel && <p className="text-[8px] text-gray-300 mt-0.5">{stat.trendLabel}</p>}
-      </div>
-      {isClient && stat.breakdown && stat.breakdown.length > 0 && (
-        <div className="pt-3 border-t border-gray-50">
-          <div className="h-[90px] w-full relative mb-3">
-            <ResponsiveContainer width="100%" height="100%" minWidth={0} initialDimension={{ width: 200, height: 90 }}>
-              <PieChart>
-                <Pie data={stat.breakdown} dataKey="quantity" nameKey="name"
-                  cx="50%" cy="50%" innerRadius={28} outerRadius={42} paddingAngle={4} stroke="none">
-                  {stat.breakdown.map((_: any, i: number) => (
-                    <Cell key={i} fill={BRANCH_COLORS[i % BRANCH_COLORS.length]} />
-                  ))}
-                </Pie>
-                <Tooltip
-                  contentStyle={{ borderRadius: '10px', border: 'none', boxShadow: '0 8px 24px rgba(0,0,0,0.1)', fontSize: '10px', fontWeight: 700 }}
-                  formatter={(val: any) => [stat.breakdown[0]?.isCurrency ? `Rp ${Number(val).toLocaleString()}` : Number(val).toLocaleString(), '']}
-                />
-              </PieChart>
-            </ResponsiveContainer>
-            <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-              <span className="text-[8px] font-black text-gray-300 uppercase">Cabang</span>
+
+        <div>
+          <p className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">{stat.label}</p>
+          <p className="text-xl lg:text-2xl font-black text-slate-900 tracking-tight mt-1 leading-tight">
+            {isCurrency ? 'Rp ' : ''}{stat.value}
+          </p>
+          {stat.trendLabel && (
+            <p className="text-[11px] text-slate-400 font-medium mt-1">{stat.trendLabel}</p>
+          )}
+        </div>
+
+        {isClient && stat.breakdown && stat.breakdown.length > 0 && (
+          <div className="pt-4 mt-auto border-t border-slate-100">
+            <div className="flex items-center gap-4">
+              <div className="h-[72px] w-[72px] flex-shrink-0 relative">
+                <ResponsiveContainer width="100%" height="100%" minWidth={0} initialDimension={{ width: 72, height: 72 }}>
+                  <PieChart>
+                    <Pie
+                      data={stat.breakdown}
+                      dataKey="quantity"
+                      nameKey="name"
+                      cx="50%"
+                      cy="50%"
+                      innerRadius={22}
+                      outerRadius={34}
+                      paddingAngle={3}
+                      stroke="none"
+                    >
+                      {stat.breakdown.map((_: any, i: number) => (
+                        <Cell key={i} fill={BRANCH_COLORS[i % BRANCH_COLORS.length]} />
+                      ))}
+                    </Pie>
+                    <Tooltip
+                      contentStyle={{
+                        borderRadius: '10px',
+                        border: '1px solid #e2e8f0',
+                        boxShadow: '0 8px 24px rgba(15,23,42,0.08)',
+                        fontSize: '11px',
+                        fontWeight: 600,
+                      }}
+                      formatter={(val: any) => [
+                        stat.breakdown[0]?.isCurrency ? formatRupiah(val) : Number(val).toLocaleString('id-ID'),
+                        '',
+                      ]}
+                    />
+                  </PieChart>
+                </ResponsiveContainer>
+              </div>
+              <div className="flex-1 min-w-0 space-y-1.5">
+                {stat.breakdown.map((item: any, i: number) => (
+                  <div key={i} className="flex items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span
+                        className="w-2 h-2 rounded-full flex-shrink-0"
+                        style={{ backgroundColor: BRANCH_COLORS[i % BRANCH_COLORS.length] }}
+                      />
+                      <span className="font-semibold text-slate-600 truncate" title={item.name}>
+                        {item.code}
+                      </span>
+                    </div>
+                    <span className="font-bold text-slate-900 tabular-nums whitespace-nowrap">
+                      {item.isCurrency ? `Rp ${formatAxisCompact(Number(item.quantity))}` : Number(item.quantity).toLocaleString('id-ID')}
+                    </span>
+                  </div>
+                ))}
+              </div>
             </div>
           </div>
-          <div className="space-y-1.5">
-            {stat.breakdown.map((item: any, i: number) => (
-              <div key={i} className="flex justify-between items-center">
-                <div className="flex items-center gap-1.5">
-                  <div className="w-1.5 h-1.5 rounded-full flex-shrink-0" style={{ backgroundColor: BRANCH_COLORS[i % BRANCH_COLORS.length] }} />
-                  <span className="text-[10px] font-semibold text-gray-400 uppercase truncate max-w-[70px]" title={item.name}>{item.code}</span>
-                </div>
-                <span className="text-[10px] font-black text-gray-700">
-                  {item.isCurrency ? 'Rp ' : ''}{Number(item.quantity).toLocaleString()}
-                </span>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
+        )}
+      </div>
     </motion.div>
   )
 }
 
 function QuickShortcuts({ user }: { user: any }) {
   const [activeSection, setActiveSection] = useState<string | null>(null)
-  
+
   const groups = [
-    { label: 'Pendaftaran', id: 'reg',        icon: FiUserPlus,    color: 'bg-emerald-500',  section: 'Layanan Utama',         groupLabel: 'Pendaftaran & Antrian' },
-    { label: 'Pelayanan',   id: 'medis',      icon: FiActivity,    color: 'bg-indigo-500',   section: 'Layanan Utama',         groupLabel: 'Pelayanan Medis' },
-    { label: 'Farmasi',     id: 'farmasi',    icon: FiPackage,     color: 'bg-violet-500',   section: 'Layanan Utama',         groupLabel: 'Farmasi' },
-    { label: 'Billing',     id: 'billing',    icon: FiCreditCard,  color: 'bg-teal-500',     section: 'Keuangan & Akuntansi',  groupLabel: 'Billing & Pembayaran' },
-    { label: 'Logistik',    id: 'logistik',   icon: FiShoppingBag, color: 'bg-orange-500',   section: 'Logistik & Inventaris', groupLabel: 'Pengadaan & Logistik' },
-    { label: 'Inventaris',  id: 'inventaris', icon: FiBox,         color: 'bg-cyan-500',     section: 'Logistik & Inventaris', groupLabel: 'Stok & Inventaris' },
-    { label: 'Akuntansi',   id: 'accounting', icon: FiBookOpen,    color: 'bg-amber-500',    section: 'Keuangan & Akuntansi',  groupLabel: 'Laporan & Akuntansi' },
-    { label: 'Master Data', id: 'master',     icon: FiDatabase,    color: 'bg-slate-700',    section: 'Pengaturan Master',     groupLabel: 'Pengaturan Sistem' },
+    { label: 'Pendaftaran', id: 'reg',        icon: FiUserPlus,    color: 'bg-emerald-600', section: 'Layanan Utama',         groupLabel: 'Pendaftaran & Antrian' },
+    { label: 'Pelayanan',   id: 'medis',      icon: FiActivity,    color: 'bg-indigo-600',  section: 'Layanan Utama',         groupLabel: 'Pelayanan Medis' },
+    { label: 'Farmasi',     id: 'farmasi',    icon: FiPackage,     color: 'bg-violet-600',  section: 'Layanan Utama',         groupLabel: 'Farmasi' },
+    { label: 'Billing',     id: 'billing',    icon: FiCreditCard,  color: 'bg-teal-600',    section: 'Keuangan & Akuntansi',  groupLabel: 'Billing & Pembayaran' },
+    { label: 'Logistik',    id: 'logistik',   icon: FiShoppingBag, color: 'bg-orange-600',  section: 'Logistik & Inventaris', groupLabel: 'Pengadaan & Logistik' },
+    { label: 'Inventaris',  id: 'inventaris', icon: FiBox,         color: 'bg-cyan-600',    section: 'Logistik & Inventaris', groupLabel: 'Stok & Inventaris' },
+    { label: 'Akuntansi',   id: 'accounting', icon: FiBookOpen,    color: 'bg-amber-600',   section: 'Keuangan & Akuntansi',  groupLabel: 'Laporan & Akuntansi' },
+    { label: 'Master Data', id: 'master',     icon: FiDatabase,    color: 'bg-slate-700',   section: 'Pengaturan Master',     groupLabel: 'Pengaturan Sistem' },
   ]
 
   const colors = [
-    { text: 'text-indigo-500', bg: 'bg-indigo-50' },
-    { text: 'text-emerald-500', bg: 'bg-emerald-50' },
-    { text: 'text-sky-500', bg: 'bg-sky-50' },
-    { text: 'text-amber-500', bg: 'bg-amber-50' },
-    { text: 'text-rose-500', bg: 'bg-rose-50' },
-    { text: 'text-violet-500', bg: 'bg-violet-50' },
-    { text: 'text-teal-500', bg: 'bg-teal-50' },
-    { text: 'text-orange-500', bg: 'bg-orange-50' },
-    { text: 'text-pink-500', bg: 'bg-pink-50' },
-    { text: 'text-blue-500', bg: 'bg-blue-50' },
+    { text: 'text-indigo-600', bg: 'bg-indigo-50' },
+    { text: 'text-emerald-600', bg: 'bg-emerald-50' },
+    { text: 'text-sky-600', bg: 'bg-sky-50' },
+    { text: 'text-amber-600', bg: 'bg-amber-50' },
+    { text: 'text-rose-600', bg: 'bg-rose-50' },
+    { text: 'text-violet-600', bg: 'bg-violet-50' },
+    { text: 'text-teal-600', bg: 'bg-teal-50' },
+    { text: 'text-orange-600', bg: 'bg-orange-50' },
   ]
 
-  // Get items for a group based on role/permissions
   const getGroupItems = (sectionName: string, groupLabel: string) => {
     const section = ALL_MENU_GROUPS.find(s => s.section === sectionName)
     if (!section) return []
     const group = section.groups.find(g => g.label === groupLabel)
     if (!group) return []
-    
+
     return group.items.filter((item: any) => {
       if (item.roles && !item.roles.includes(user.role)) return false
       if (item.role && item.role !== user.role) return false
       if (group.moduleId && user.permissions && !user.permissions.includes(group.moduleId)) {
-          if (user.role !== 'SUPER_ADMIN') return false
+        if (user.role !== 'SUPER_ADMIN') return false
       }
       return true
     })
   }
 
-  const activeItems = activeSection ? getGroupItems(
-    groups.find(g => g.id === activeSection)?.section || '',
-    groups.find(g => g.id === activeSection)?.groupLabel || ''
-  ) : []
+  const visibleGroups = groups.filter(g => getGroupItems(g.section, g.groupLabel).length > 0)
+  if (visibleGroups.length === 0) return null
+
+  const activeItems = activeSection
+    ? getGroupItems(
+        groups.find(g => g.id === activeSection)?.section || '',
+        groups.find(g => g.id === activeSection)?.groupLabel || ''
+      )
+    : []
 
   return (
-    <div className="space-y-6">
-      <div className="flex items-center justify-between px-2">
-        <div className="flex items-center gap-3">
-          <div className="w-1.5 h-6 bg-primary rounded-full" />
-          <h3 className="text-base font-black text-slate-800 tracking-tight">Quick Access</h3>
-        </div>
-        <div className="px-3 py-1 bg-slate-100 rounded-full text-[10px] font-bold text-slate-400 uppercase tracking-widest">
-          {groups.length} groups
+    <section className="space-y-4">
+      <div className="flex items-center justify-between">
+        <div>
+          <h2 className="text-sm font-black text-slate-900 uppercase tracking-wider">Akses Cepat Modul</h2>
+          <p className="text-xs text-slate-500 mt-0.5">Pintasan langsung ke modul operasional sesuai hak akses Anda</p>
         </div>
       </div>
 
-      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-4 xl:grid-cols-8 gap-4">
-        {groups.map((group, idx) => {
+      <div className="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-8 gap-3">
+        {visibleGroups.map((group) => {
           const items = getGroupItems(group.section, group.groupLabel)
           const isActive = activeSection === group.id
-          if (items.length === 0) return null
-
           return (
-            <button 
-              key={idx}
+            <button
+              key={group.id}
               onClick={() => setActiveSection(isActive ? null : group.id)}
-              className={`p-6 rounded-[2rem] border transition-all duration-300 flex flex-col items-center gap-4 group relative ${
-                isActive 
-                 ? 'bg-white border-primary shadow-xl ring-2 ring-primary/10' 
-                 : 'bg-white border-gray-100 hover:border-gray-300 hover:shadow-lg'
+              className={`p-4 rounded-2xl border transition-all flex flex-col items-center gap-2.5 text-center ${
+                isActive
+                  ? 'bg-indigo-50/40 border-indigo-500 shadow-md ring-2 ring-indigo-100'
+                  : 'bg-white border-slate-200/80 hover:border-slate-300 hover:shadow-sm'
               }`}
             >
-              <div className={`w-14 h-14 rounded-2xl flex items-center justify-center transition-all duration-500 shadow-lg ${group.color}`}>
-                 <group.icon className="w-7 h-7 text-white" />
+              <div className={`w-11 h-11 rounded-xl flex items-center justify-center text-white shadow-sm ${group.color}`}>
+                <group.icon className="w-5 h-5" />
               </div>
-              <div className="text-center">
-                 <p className="text-xs font-black text-slate-800 uppercase tracking-wider leading-tight">
-                   {group.label}
-                 </p>
-                 <p className="text-[10px] font-bold mt-1 text-slate-400 tracking-tight">
-                   {items.length} menus
-                 </p>
+              <div>
+                <p className="text-xs font-bold text-slate-800 leading-tight">{group.label}</p>
+                <p className="text-[11px] text-slate-400 mt-0.5">{items.length} menu</p>
               </div>
-              {isActive && (
-                 <div className="absolute -bottom-1 left-1/2 -translate-x-1/2 w-8 h-1 bg-primary rounded-full" />
-              )}
             </button>
           )
         })}
@@ -208,252 +271,188 @@ function QuickShortcuts({ user }: { user: any }) {
       <AnimatePresence mode="wait">
         {activeSection && activeItems.length > 0 && (
           <motion.div
-            initial={{ opacity: 0, y: 10 }}
+            initial={{ opacity: 0, y: 6 }}
             animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: 10 }}
-            transition={{ duration: 0.3 }}
+            exit={{ opacity: 0, y: 6 }}
+            transition={{ duration: 0.2 }}
+            className="p-5 bg-white rounded-2xl border border-slate-200 shadow-md space-y-4"
           >
-            <div className="p-6 bg-white rounded-[2rem] border border-gray-100 shadow-xl space-y-4">
-              <div className="flex items-center justify-between border-b border-gray-50 pb-3">
-                 <h4 className="text-xs font-black text-slate-800 uppercase tracking-widest">
-                   {groups.find(g => g.id === activeSection)?.label} Menu Selection
-                 </h4>
-                 <button onClick={() => setActiveSection(null)} className="text-[10px] font-bold text-slate-400 hover:text-primary uppercase tracking-widest transition-colors">Close</button>
-              </div>
-
-              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 xl:grid-cols-8 gap-3">
-                {activeItems.map((item: any, i: number) => {
-                  const ItemIcon = item.icon
-                  const color = colors[i % colors.length]
-                  return (
-                    <Link key={i} href={item.href} 
-                      className="flex flex-col items-center gap-2 p-3 rounded-2xl hover:bg-gray-50 transition-all group active:scale-90"
-                    >
-                      <div className={`w-10 h-10 rounded-xl ${color.bg} flex items-center justify-center group-hover:scale-110 transition-transform duration-300`}>
-                        <ItemIcon className={`w-5 h-5 ${color.text}`} />
-                      </div>
-                      <span className="text-[9px] font-black text-slate-500 text-center uppercase tracking-tight leading-tight group-hover:text-primary">
-                        {item.label}
-                      </span>
-                    </Link>
-                  )
-                })}
-              </div>
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <h4 className="text-xs font-black text-slate-800 uppercase tracking-wider">
+                Menu {groups.find(g => g.id === activeSection)?.label}
+              </h4>
+              <button
+                onClick={() => setActiveSection(null)}
+                className="text-xs font-semibold text-slate-500 hover:text-indigo-600 transition-colors"
+              >
+                Tutup
+              </button>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-2.5">
+              {activeItems.map((item: any, i: number) => {
+                const ItemIcon = item.icon
+                const color = colors[i % colors.length]
+                return (
+                  <Link
+                    key={i}
+                    href={item.href}
+                    className="flex items-center gap-3 p-3 rounded-xl border border-slate-100 hover:border-indigo-200 hover:bg-indigo-50/40 transition-all group"
+                  >
+                    <div className={`w-9 h-9 rounded-lg ${color.bg} flex items-center justify-center flex-shrink-0`}>
+                      <ItemIcon className={`w-4 h-4 ${color.text}`} />
+                    </div>
+                    <span className="text-xs font-bold text-slate-700 group-hover:text-indigo-700 leading-tight">
+                      {item.label}
+                    </span>
+                  </Link>
+                )
+              })}
             </div>
           </motion.div>
         )}
       </AnimatePresence>
-    </div>
+    </section>
   )
 }
 
-
-
 function StaffDashboard({ user, data, refreshing, fetchStats, todayLabel }: any) {
   const todayData = data?.today || {}
-  
+
   return (
-    <div className="space-y-8 pb-10 w-full">
-      {/* ── Page Header & Welcome ── */}
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-6 bg-white p-8 rounded-[3rem] border border-gray-100 shadow-sm relative overflow-hidden">
-        <div className="absolute top-0 right-0 -mt-10 -mr-10 w-40 h-40 bg-emerald-500/5 blur-[80px] rounded-full" />
-        <div className="relative z-10">
-          <div className="flex items-center gap-3 mb-3">
-             <div className="px-3 py-1 bg-emerald-50 text-emerald-600 rounded-full text-[10px] font-black uppercase tracking-widest flex items-center gap-2 border border-emerald-100">
-               <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-               Klinik Aktif
-             </div>
-             <span className="text-[10px] font-bold text-gray-400 uppercase tracking-widest">{todayLabel}</span>
-          </div>
-          <h1 className="text-3xl md:text-4xl font-black text-slate-900 tracking-tight">
-            Selamat Datang, {' '}
-            <span className="text-transparent bg-clip-text bg-gradient-to-r from-indigo-600 to-emerald-600">
-              {user?.name?.split(' ')[0]}
+    <div className="space-y-6 pb-10 w-full">
+      {/* Header */}
+      <div className="bg-white p-6 md:p-8 rounded-2xl border border-slate-200/80 shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-5">
+        <div>
+          <div className="flex flex-wrap items-center gap-2.5 mb-2">
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-full text-[11px] font-bold">
+              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+              Operasional Aktif
             </span>
+            <span className="text-xs font-medium text-slate-500">{todayLabel}</span>
+          </div>
+          <h1 className="text-2xl md:text-3xl font-black text-slate-900 tracking-tight">
+            Selamat Datang, {user?.name?.split(' ')[0]}
           </h1>
-          <p className="text-sm text-gray-500 mt-2 font-medium max-w-lg">
-            Siap untuk memberikan pelayanan terbaik hari ini? Anda memiliki <span className="text-indigo-600 font-bold">{todayData.activeQueue || 0} pasien</span> dalam antrian aktif.
+          <p className="text-sm text-slate-500 mt-1">
+            Saat ini terdapat <span className="font-bold text-indigo-600">{todayData.activeQueue || 0} pasien</span> dalam antrian aktif dan{' '}
+            <span className="font-bold text-violet-600">{todayData.pendingPharmacy || 0} resep</span> menunggu di farmasi.
           </p>
         </div>
-        <div className="flex items-center gap-3 relative z-10">
-           <button onClick={fetchStats}
-             className="flex items-center gap-3 px-6 py-3.5 bg-white border border-gray-200 rounded-2xl text-gray-500 font-bold text-xs uppercase tracking-widest hover:border-emerald-500 hover:text-emerald-600 hover:shadow-lg transition-all active:scale-95"
-           >
-             <FiRefreshCw className={`w-4 h-4 ${refreshing ? 'animate-spin' : ''}`} />
-             Refresh Data
-           </button>
-        </div>
+        <button
+          onClick={fetchStats}
+          className="inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-white border border-slate-200 rounded-xl text-slate-700 font-bold text-xs hover:bg-slate-50 transition-all shadow-sm"
+        >
+          <FiRefreshCw className={`w-4 h-4 ${refreshing ? 'animate-spin' : ''}`} />
+          Perbarui Data
+        </button>
       </div>
 
-      {/* ── Operational Bento Grid ── */}
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5">
-        <div className="bg-indigo-600 p-8 rounded-[2.5rem] shadow-xl shadow-indigo-200 relative overflow-hidden group">
-           <div className="absolute top-0 right-0 p-6 opacity-20 group-hover:scale-125 transition-transform duration-500">
-             <FiUserPlus className="w-20 h-20 text-white" />
-           </div>
-           <p className="text-white/70 text-[10px] font-black uppercase tracking-[0.2em] mb-1">Total Registrasi</p>
-           <h3 className="text-4xl font-black text-white">{todayData.registrations ?? 0}</h3>
-           <p className="text-white/50 text-[10px] font-bold mt-4 italic">Pasien baru & lama hari ini</p>
-        </div>
-
-        <div className="bg-white p-8 rounded-[2.5rem] border border-gray-100 shadow-sm relative overflow-hidden group">
-           <div className="absolute top-0 right-0 p-6 opacity-5 group-hover:scale-125 transition-transform duration-500">
-             <FiActivity className="w-20 h-20 text-emerald-600" />
-           </div>
-           <p className="text-gray-400 text-[10px] font-black uppercase tracking-[0.2em] mb-1">Antrian Aktif</p>
-           <h3 className="text-4xl font-black text-emerald-600">{todayData.activeQueue ?? 0}</h3>
-           <div className="flex items-center gap-2 mt-4 text-[10px] font-bold text-emerald-600/70">
-              <span className="flex h-2 w-2 rounded-full bg-emerald-500 animate-ping" />
-              Real-time monitoring
-           </div>
-        </div>
-
-        <div className="bg-white p-8 rounded-[2.5rem] border border-gray-100 shadow-sm relative overflow-hidden group">
-           <div className="absolute top-0 right-0 p-6 opacity-5 group-hover:scale-125 transition-transform duration-500">
-             <FiPackage className="w-20 h-20 text-violet-600" />
-           </div>
-           <p className="text-gray-400 text-[10px] font-black uppercase tracking-[0.2em] mb-1">Menunggu Farmasi</p>
-           <h3 className="text-4xl font-black text-violet-600">{todayData.pendingPharmacy ?? 0}</h3>
-           <p className="text-gray-400 text-[10px] font-bold mt-4 italic">Resep belum diproses</p>
-        </div>
-
-        <div className="bg-white p-8 rounded-[2.5rem] border border-gray-100 shadow-sm relative overflow-hidden group">
-           <div className="absolute top-0 right-0 p-6 opacity-5 group-hover:scale-125 transition-transform duration-500 text-amber-600">
-             <FiCalendar className="w-20 h-20" />
-           </div>
-           <p className="text-gray-400 text-[10px] font-black uppercase tracking-[0.2em] mb-1">Janji Temu</p>
-           <h3 className="text-4xl font-black text-amber-600">{todayData.appointments ?? 0}</h3>
-           <p className="text-gray-400 text-[10px] font-bold mt-4 italic">Jadwal konsultasi hari ini</p>
-        </div>
-      </div>
-
-      {/* ── Primary Quick Actions ── */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+      {/* KPI Grid */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         {[
-          { label: 'Registrasi Pasien', desc: 'Daftarkan kunjungan pasien baru / lama', icon: FiUserPlus, color: 'text-indigo-600', bg: 'bg-indigo-50', border: 'border-indigo-100', href: '/admin/transactions/registration' },
-          { label: 'Monitor Antrian', desc: 'Kelola alur pelayanan pasien saat ini', icon: FiActivity, color: 'text-emerald-600', bg: 'bg-emerald-50', border: 'border-emerald-100', href: '/admin/transactions/queue' },
-          { label: 'Database Pasien', desc: 'Cari riwayat dan rekam medis lengkap', icon: FiUsers, color: 'text-sky-600', bg: 'bg-sky-50', border: 'border-sky-100', href: '/admin/master/patients' },
+          { label: 'Total Kunjungan Hari Ini', value: todayData.registrations ?? 0, sub: 'Pasien baru & lama', icon: FiUserPlus, color: 'text-indigo-600', bg: 'bg-indigo-50' },
+          { label: 'Antrian Aktif', value: todayData.activeQueue ?? 0, sub: 'Sedang menunggu / dilayani', icon: FiActivity, color: 'text-emerald-600', bg: 'bg-emerald-50' },
+          { label: 'Menunggu Farmasi', value: todayData.pendingPharmacy ?? 0, sub: 'Resep belum selesai', icon: FiPackage, color: 'text-violet-600', bg: 'bg-violet-50' },
+          { label: 'Janji Temu', value: todayData.appointments ?? 0, sub: 'Jadwal konsultasi hari ini', icon: FiCalendar, color: 'text-amber-600', bg: 'bg-amber-50' },
+        ].map((kpi, i) => (
+          <div key={i} className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm flex items-start justify-between gap-3">
+            <div>
+              <p className="text-xs font-bold text-slate-500">{kpi.label}</p>
+              <p className="text-3xl font-black text-slate-900 mt-2 tabular-nums">{kpi.value}</p>
+              <p className="text-[11px] text-slate-400 mt-1">{kpi.sub}</p>
+            </div>
+            <div className={`w-11 h-11 rounded-xl ${kpi.bg} flex items-center justify-center flex-shrink-0`}>
+              <kpi.icon className={`w-5 h-5 ${kpi.color}`} />
+            </div>
+          </div>
+        ))}
+      </div>
+
+      {/* Quick Actions */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        {[
+          { label: 'Registrasi Pasien', desc: 'Daftarkan kunjungan pasien baru atau lama', icon: FiUserPlus, color: 'text-indigo-600', bg: 'bg-indigo-50', href: '/admin/transactions/registration' },
+          { label: 'Monitor Antrian', desc: 'Pantau alur pelayanan poli secara real-time', icon: FiActivity, color: 'text-emerald-600', bg: 'bg-emerald-50', href: '/admin/transactions/queue' },
+          { label: 'Database Pasien', desc: 'Cari riwayat kunjungan dan rekam medis', icon: FiUsers, color: 'text-sky-600', bg: 'bg-sky-50', href: '/admin/master/patients' },
         ].map((act, i) => (
-          <Link key={i} href={act.href} className="group bg-white p-8 rounded-[3rem] border border-gray-100 shadow-sm hover:shadow-2xl hover:border-primary/20 transition-all flex flex-col gap-6 relative overflow-hidden active:scale-95">
-            <div className="absolute top-0 right-0 w-24 h-24 bg-gradient-to-bl from-gray-50 to-transparent rounded-bl-[4rem]" />
-            <div className={`w-16 h-16 ${act.bg} rounded-2xl flex items-center justify-center group-hover:scale-110 group-hover:rotate-3 transition-all duration-500 shadow-sm`}>
-              <act.icon className={`w-8 h-8 ${act.color}`} />
+          <Link
+            key={i}
+            href={act.href}
+            className="group bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm hover:border-indigo-300 hover:shadow-md transition-all flex items-start gap-4"
+          >
+            <div className={`w-12 h-12 ${act.bg} rounded-xl flex items-center justify-center flex-shrink-0`}>
+              <act.icon className={`w-6 h-6 ${act.color}`} />
             </div>
-            <div className="relative z-10">
-              <h3 className="text-xl font-black text-gray-900 mb-2">{act.label}</h3>
-              <p className="text-xs font-medium text-gray-400 leading-relaxed">{act.desc}</p>
-            </div>
-            <div className="flex items-center gap-2 text-[10px] font-black text-gray-400 group-hover:text-primary transition-colors uppercase tracking-widest mt-auto">
-               Akses Modul <FiArrowRight className="w-4 h-4" />
+            <div className="flex-1 min-w-0">
+              <h3 className="text-sm font-black text-slate-900 group-hover:text-indigo-700 transition-colors">{act.label}</h3>
+              <p className="text-xs text-slate-500 mt-1">{act.desc}</p>
+              <span className="inline-flex items-center gap-1 text-[11px] font-bold text-indigo-600 mt-3">
+                Buka Modul <FiArrowRight className="w-3.5 h-3.5" />
+              </span>
             </div>
           </Link>
         ))}
       </div>
 
-      {/* ── QUICK ACCESS MODULES (Compact Mobile Style) ── */}
       <QuickShortcuts user={user} />
 
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
-        {/* ── Recent Activity List ── */}
-        <div className="lg:col-span-2 bg-white rounded-[3rem] border border-gray-100 shadow-sm overflow-hidden flex flex-col">
-           <div className="p-8 border-b border-gray-50 flex items-center justify-between">
-              <div>
-                <h2 className="text-xl font-black text-gray-900 tracking-tight">Pasien Terdaftar Hari Ini</h2>
-                <p className="text-[10px] font-bold text-gray-400 uppercase tracking-widest mt-1">Timeline pendaftaran terkini</p>
-              </div>
-              <Link href="/admin/transactions/registration" className="px-5 py-2.5 bg-gray-50 text-gray-500 rounded-xl text-[10px] font-black uppercase tracking-widest hover:bg-indigo-600 hover:text-white transition-all shadow-sm">
-                Lihat Semua
-              </Link>
-           </div>
-
-           <div className="p-6 flex-1">
-             {data?.recentRegistrations && data.recentRegistrations.length > 0 ? (
-              <div className="space-y-3">
-                {data.recentRegistrations.map((reg: any) => {
-                   const statusColor: Record<string, string> = {
-                    completed:  'bg-emerald-50 text-emerald-600 border-emerald-100',
-                    waiting:    'bg-amber-50 text-amber-600 border-amber-100',
-                    cancelled:  'bg-rose-50 text-rose-500 border-rose-100',
-                    in_progress:'bg-sky-50 text-sky-600 border-sky-100',
-                  }
-                  return (
-                    <div key={reg.id} className="flex items-center gap-5 p-4 rounded-3xl bg-gray-50/30 border border-transparent hover:border-gray-100 hover:bg-white hover:shadow-lg transition-all group">
-                       <div className="w-14 h-14 bg-white rounded-2xl flex items-center justify-center font-black text-xl text-gray-300 group-hover:text-primary transition-colors border border-gray-100 flex-shrink-0 shadow-sm">
-                        {reg.patient?.name?.[0]}
-                      </div>
-                      <div className="flex-1 min-w-0">
-                        <div className="flex items-center justify-between gap-4 mb-1.5">
-                          <h4 className="text-base font-black text-gray-900 truncate group-hover:text-primary transition-colors">{reg.patient?.name}</h4>
-                          <span className={`text-[9px] font-black px-2.5 py-1 rounded-lg uppercase border ${statusColor[reg.status] || 'bg-gray-100 text-gray-500 border-gray-200'}`}>
-                            {reg.status}
-                          </span>
-                        </div>
-                        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[10px] font-bold text-gray-400">
-                           <span className="flex items-center gap-1.5"><FiFileText className="w-3.5 h-3.5" /> RM: {reg.patient?.medicalRecordNo}</span>
-                           <span className="w-1 h-1 bg-gray-200 rounded-full" />
-                           <span className="flex items-center gap-1.5 uppercase tracking-tighter text-gray-500"><FiActivity className="w-3.5 h-3.5" /> {reg.visitType}</span>
-                           <span className="w-1 h-1 bg-gray-200 rounded-full" />
-                           <span className="flex items-center gap-1.5">
-                             <FiClock className="w-3.5 h-3.5" /> 
-                             {reg.createdAt && !isNaN(new Date(reg.createdAt).getTime()) 
-                               ? format(new Date(reg.createdAt), 'HH:mm') 
-                               : '--:--'} WIB
-                           </span>
-                        </div>
-                      </div>
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        <div className="lg:col-span-2 bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden">
+          <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between">
+            <div>
+              <h2 className="text-sm font-black text-slate-900">Pasien Terdaftar Hari Ini</h2>
+              <p className="text-xs text-slate-500">Daftar registrasi terbaru</p>
+            </div>
+            <Link
+              href="/admin/transactions/registration"
+              className="text-xs font-bold text-indigo-600 hover:text-indigo-800 inline-flex items-center gap-1"
+            >
+              Lihat Semua <FiChevronRight className="w-4 h-4" />
+            </Link>
+          </div>
+          <div className="divide-y divide-slate-100">
+            {data?.recentRegistrations?.length > 0 ? (
+              data.recentRegistrations.map((reg: any) => {
+                const st = formatStatusLabel(reg.status)
+                return (
+                  <div key={reg.id} className="px-6 py-3.5 flex items-center justify-between gap-4 hover:bg-slate-50/70 transition-colors">
+                    <div className="min-w-0">
+                      <p className="text-sm font-bold text-slate-900 truncate">{reg.patient?.name}</p>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        RM: {reg.patient?.medicalRecordNo} · {reg.visitType} ·{' '}
+                        {reg.createdAt && !isNaN(new Date(reg.createdAt).getTime())
+                          ? `${format(new Date(reg.createdAt), 'HH:mm')} WIB`
+                          : '--:--'}
+                      </p>
                     </div>
-                  )
-                })}
+                    <span className={`text-[11px] font-bold px-2.5 py-1 rounded-full border flex-shrink-0 ${st.className}`}>
+                      {st.label}
+                    </span>
+                  </div>
+                )
+              })
+            ) : (
+              <div className="py-12 text-center text-slate-400 text-sm font-medium">
+                Belum ada pendaftaran pasien hari ini
               </div>
-             ) : (
-              <div className="py-20 text-center flex flex-col items-center gap-4">
-                 <div className="w-20 h-20 bg-gray-50 rounded-full flex items-center justify-center text-gray-200">
-                    <FiFileText className="w-10 h-10" />
-                 </div>
-                 <p className="text-gray-300 font-bold text-xs uppercase tracking-widest italic">Belum ada aktivitas hari ini</p>
-              </div>
-             )}
-           </div>
+            )}
+          </div>
         </div>
 
-        {/* ── Status & Info Card ── */}
-        <div className="space-y-8">
-           <div className="bg-slate-900 p-10 rounded-[3rem] text-white shadow-2xl relative overflow-hidden">
-              <div className="absolute top-0 right-0 w-32 h-32 bg-indigo-500/10 blur-[50px] rounded-full" />
-              <div className="relative z-10 space-y-6">
-                <FiShield className="w-12 h-12 text-indigo-400" />
-                <h3 className="text-2xl font-black leading-tight tracking-tight">Keamanan Data Pasien</h3>
-                <p className="text-xs text-white/50 leading-relaxed font-medium">
-                  Selalu pastikan untuk mengunci layar saat meninggalkan workspace Anda. Keamanan data rekam medis pasien adalah prioritas utama.
-                </p>
-                <div className="pt-4 border-t border-white/10 flex items-center gap-3">
-                   <div className="w-10 h-10 rounded-full bg-indigo-500/20 flex items-center justify-center text-indigo-400">
-                     <FiLock className="w-5 h-5" />
-                   </div>
-                   <span className="text-[10px] font-black uppercase tracking-widest text-indigo-300">Protected Session</span>
-                </div>
-              </div>
-           </div>
-
-           <div className="bg-white p-10 rounded-[3rem] border border-gray-100 shadow-sm space-y-6">
-              <h4 className="text-xs font-black text-gray-400 uppercase tracking-[0.2em]">Kinerja Pelayanan</h4>
-              <div className="space-y-6">
-                 {[
-                   { label: 'Waktu Tunggu Rerata', val: '12 Min', color: 'bg-emerald-500', trend: '+2%' },
-                   { label: 'Kepuasan Pasien', val: '98%', color: 'bg-indigo-500', trend: 'Stable' },
-                 ].map((k, i) => (
-                   <div key={i} className="space-y-3">
-                      <div className="flex justify-between items-end">
-                        <span className="text-xs font-bold text-gray-700">{k.label}</span>
-                        <span className="text-sm font-black text-gray-900">{k.val}</span>
-                      </div>
-                      <div className="h-2 w-full bg-gray-50 rounded-full overflow-hidden">
-                        <div className={`h-full ${k.color} rounded-full`} style={{ width: k.val }} />
-                      </div>
-                   </div>
-                 ))}
-              </div>
-           </div>
+        <div className="bg-slate-900 p-6 rounded-2xl text-white shadow-md flex flex-col justify-between gap-6">
+          <div className="space-y-3">
+            <div className="w-11 h-11 rounded-xl bg-indigo-500/20 flex items-center justify-center">
+              <FiShield className="w-6 h-6 text-indigo-300" />
+            </div>
+            <h3 className="text-lg font-black">Keamanan Data Pasien</h3>
+            <p className="text-xs text-slate-300 leading-relaxed">
+              Selalu kunci layar atau keluar dari akun saat meninggalkan komputer. Data rekam medis pasien dilindungi kerahasiaannya.
+            </p>
+          </div>
+          <div className="pt-4 border-t border-white/10 flex items-center gap-3 text-xs text-indigo-200 font-semibold">
+            <FiLock className="w-4 h-4" />
+            Sesi Terenkripsi Aktif
+          </div>
         </div>
       </div>
     </div>
@@ -466,7 +465,8 @@ export default function AdminDashboard() {
   const [data, setData] = useState<any>(null)
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
-  const [range, setRange] = useState('week')
+  const [errorMsg, setErrorMsg] = useState<string | null>(null)
+  const [range, setRange] = useState<'week' | 'month' | 'year'>('week')
   const [isClient, setIsClient] = useState(false)
   const [alertTab, setAlertTab] = useState<'stock' | 'expiry' | 'maintenance' | 'insurance'>('stock')
 
@@ -483,10 +483,12 @@ export default function AdminDashboard() {
     if (!isAuthenticated) return
     try {
       setRefreshing(true)
+      setErrorMsg(null)
       const res = await api.get(`/dashboard/stats?range=${range}`)
       setData(res.data)
-    } catch (e) {
+    } catch (e: any) {
       console.error('Failed to fetch dashboard data', e)
+      setErrorMsg(e?.response?.data?.message || 'Gagal memuat data dashboard. Silakan coba lagi.')
     } finally {
       setLoading(false)
       setRefreshing(false)
@@ -495,21 +497,27 @@ export default function AdminDashboard() {
 
   useEffect(() => { fetchStats() }, [fetchStats])
 
+  const periodTotals = useMemo(() => {
+    const trend = data?.financialTrend || []
+    const revenue = trend.reduce((s: number, d: any) => s + (Number(d.revenue) || 0), 0)
+    const expense = trend.reduce((s: number, d: any) => s + (Number(d.expense) || 0), 0)
+    return { revenue, expense, profit: revenue - expense }
+  }, [data?.financialTrend])
+
   if (loading) {
     return (
-      <div className="h-[60vh] flex flex-col items-center justify-center gap-3">
-        <div className="w-10 h-10 border-[3px] border-primary/20 border-t-primary rounded-full animate-spin" />
-        <p className="text-gray-400 text-xs font-semibold uppercase tracking-widest animate-pulse">Memuat data...</p>
+      <div className="h-[65vh] flex flex-col items-center justify-center gap-3">
+        <div className="w-10 h-10 border-[3px] border-indigo-100 border-t-indigo-600 rounded-full animate-spin" />
+        <p className="text-slate-500 text-xs font-semibold uppercase tracking-widest">Memuat ringkasan operasional...</p>
       </div>
     )
   }
 
-  // FARMASI should never reach here (redirected above), but guard just in case
   if (user?.role === 'FARMASI') return null
 
-  const todayLabel = format(new Date(), 'EEEE, dd MMMM yyyy', { locale: id })
+  const todayLabel = format(new Date(), 'EEEE, dd MMMM yyyy', { locale: localeId })
+  const activeClinic = user?.clinics?.find((c: any) => c.id === activeClinicId) || user?.clinics?.[0]
 
-  // Render STAFF Dashboard
   if (user?.role === 'STAFF') {
     return <StaffDashboard user={user} data={data} refreshing={refreshing} fetchStats={fetchStats} todayLabel={todayLabel} />
   }
@@ -521,301 +529,446 @@ export default function AdminDashboard() {
   const maintCount = alerts.maintenanceOverdue?.length || 0
   const insCount = alerts.insuranceExpiring?.length || 0
   const totalAlerts = criticalCount + expiryCount + maintCount + insCount
+  const onDutyDoctors = data?.dutyStatus?.filter((doc: any) => doc.isOnDuty) || []
+
+  const todayKpis = [
+    {
+      label: 'Kunjungan Hari Ini',
+      value: Number(todayData.registrations ?? 0).toLocaleString('id-ID'),
+      sub: 'Total pasien terdaftar',
+      trend: todayData.registrationTrend,
+      icon: FiUserPlus,
+      iconColor: 'text-indigo-600',
+      iconBg: 'bg-indigo-50',
+      href: '/admin/transactions/registration',
+    },
+    {
+      label: 'Pendapatan Hari Ini',
+      value: formatRupiah(todayData.revenue ?? 0),
+      sub: 'Dari invoice lunas',
+      trend: todayData.revenueTrend,
+      icon: FiDollarSign,
+      iconColor: 'text-emerald-600',
+      iconBg: 'bg-emerald-50',
+      href: '/admin/finance',
+    },
+    {
+      label: 'Antrian Poli Aktif',
+      value: Number(todayData.activeQueue ?? 0).toLocaleString('id-ID'),
+      sub: 'Menunggu & dilayani',
+      trend: null,
+      icon: FiActivity,
+      iconColor: 'text-sky-600',
+      iconBg: 'bg-sky-50',
+      href: '/admin/transactions/queue',
+    },
+    {
+      label: 'Antrian Farmasi',
+      value: Number(todayData.pendingPharmacy ?? 0).toLocaleString('id-ID'),
+      sub: 'Resep belum selesai',
+      trend: null,
+      icon: FiPackage,
+      iconColor: 'text-violet-600',
+      iconBg: 'bg-violet-50',
+      href: '/admin/transactions/pharmacy',
+    },
+    {
+      label: 'Invoice Belum Lunas',
+      value: formatRupiah(todayData.unpaidInvoicesAmount ?? 0),
+      sub: `${todayData.unpaidInvoicesCount ?? 0} invoice tertunda`,
+      trend: null,
+      icon: FiFileText,
+      iconColor: 'text-rose-600',
+      iconBg: 'bg-rose-50',
+      href: '/admin/finance',
+    },
+    {
+      label: 'Hutang Supplier',
+      value: formatRupiah(todayData.supplierDebt ?? 0),
+      sub: `${todayData.pendingProcurements ?? 0} PO belum lunas`,
+      trend: null,
+      icon: FiClock,
+      iconColor: 'text-amber-600',
+      iconBg: 'bg-amber-50',
+      href: '/admin/inventory/procurement/payables',
+    },
+  ]
+
+  const rangeLabel = range === 'week' ? '7 Hari Terakhir' : range === 'month' ? '30 Hari Terakhir' : `Tahun ${new Date().getFullYear()}`
 
   return (
-    <div className="space-y-6 pb-10 w-full">
+    <div className="space-y-6 pb-12 w-full">
 
-      {/* ── Page Header ── */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2 mb-1">
-            <div className="w-1.5 h-1.5 rounded-full bg-primary animate-pulse" />
-            <span className="text-[10px] font-bold text-gray-400 uppercase tracking-widest">Dashboard Operasional</span>
-          </div>
-          <h1 className="text-lg font-black text-slate-900 tracking-tight">
-            Selamat Datang,{' '}
-            <span className="text-transparent bg-clip-text bg-gradient-to-r from-primary to-indigo-500">
-              {user?.name?.split(' ')[0]}
-            </span>
-          </h1>
-          <p className="text-[10px] text-gray-400 mt-0.5">{todayLabel}</p>
-        </div>
-        <div className="flex items-center gap-2">
-          <button onClick={fetchStats}
-            className="p-2 bg-white border border-gray-100 rounded-lg text-gray-400 hover:text-primary hover:border-primary/20 hover:shadow-sm transition-all shadow-sm"
-            title="Refresh data">
-            <FiRefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
-          </button>
-          <Link href="/admin/transactions/registration"
-            className="flex items-center gap-1.5 px-3 py-2 bg-primary hover:bg-primary/90 text-white rounded-lg font-bold text-[10px] uppercase tracking-wider shadow-md shadow-primary/20 transition-all active:scale-95">
-            <FiPlus className="w-3 h-3" />
-            Pendaftaran
-          </Link>
-        </div>
-      </div>
-
-      {/* ── TODAY'S OPERATIONAL SNAPSHOT ── */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-        {[
-          {
-            label: 'Pasien',
-            value: todayData.registrations ?? 0,
-            trend: todayData.registrationTrend,
-            icon: FiUserPlus,
-            color: 'text-indigo-500', bg: 'bg-indigo-50',
-            href: '/admin/transactions/registration',
-          },
-          {
-            label: 'Pendapatan Hari Ini',
-            value: `Rp ${(todayData.revenue ?? 0).toLocaleString()}`,
-            subValue: 'Dari Invoice Lunas',
-            trend: todayData.revenueTrend,
-            icon: FiDollarSign,
-            color: 'text-emerald-500', bg: 'bg-emerald-50',
-            href: '/admin/finance',
-          },
-          {
-            label: 'Antrian',
-            value: todayData.activeQueue ?? 0,
-            trend: null,
-            icon: FiActivity,
-            color: 'text-sky-500', bg: 'bg-sky-50',
-            href: '/admin/transactions/queue',
-          },
-          {
-            label: 'Resep',
-            value: todayData.pendingPharmacy ?? 0,
-            trend: null,
-            icon: FiPackage,
-            color: 'text-violet-500', bg: 'bg-violet-50',
-            href: '/admin/transactions/pharmacy',
-          },
-          {
-            label: 'Invoice',
-            value: `Rp ${(todayData.unpaidInvoicesAmount ?? 0).toLocaleString()}`,
-            subValue: `${todayData.unpaidInvoicesCount ?? 0} inv`,
-            trend: null,
-            icon: FiFileText,
-            color: 'text-rose-500', bg: 'bg-rose-50',
-            href: '/admin/finance',
-          },
-          {
-            label: 'Hutang',
-            value: `Rp ${(todayData.supplierDebt ?? 0).toLocaleString()}`,
-            subValue: `${todayData.pendingProcurements ?? 0} PO`,
-            trend: null,
-            icon: FiClock,
-            color: 'text-amber-500', bg: 'bg-amber-50',
-            href: '/admin/inventory/procurement/payables',
-          },
-        ].map((item, i) => {
-          const Icon = item.icon
-          const isNegative = item.trend?.startsWith('-')
-          const isPositive = item.trend?.startsWith('+')
-          return (
-            <Link key={i} href={item.href}
-              className="bg-white rounded-lg border border-gray-100 shadow-sm p-3 hover:shadow-md hover:border-primary/20 transition-all group">
-              <div className="flex items-center justify-between mb-1.5">
-                <div className={`w-6 h-6 ${item.bg} rounded-md flex items-center justify-center`}>
-                  <Icon className={`w-3 h-3 ${item.color}`} />
-                </div>
-                {item.trend && (
-                  <span className={`text-[8px] font-bold px-1 py-0.5 rounded ${
-                    isPositive ? 'bg-emerald-50 text-emerald-600' : isNegative ? 'bg-rose-50 text-rose-500' : 'bg-gray-100 text-gray-500'
-                  }`}>
-                    {item.trend}
-                  </span>
-                )}
-              </div>
-              <p className="text-xs font-black text-gray-900 leading-tight truncate">{item.value}</p>
-              {item.subValue && <p className="text-[8px] text-gray-400 mt-0.5">{item.subValue}</p>}
-              <p className="text-[8px] font-semibold text-gray-400 uppercase tracking-wider mt-0.5">{item.label}</p>
-            </Link>
-          )
-        })}
-      </div>
-      
-      {/* ── QUICK SHORTCUTS ── */}
-      {user?.role !== 'ADMIN' && <QuickShortcuts user={user} />}
-
-      {/* ── SUMMARY CARDS (all-time) ── */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        {data?.summary?.map((stat: any, index: number) => (
-          <StatCard key={index} stat={stat} index={index} isClient={isClient} />
-        ))}
-      </div>
-
-      {/* ── ALERTS PANEL ── */}
-      {totalAlerts > 0 && (
-        <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.1 }}
-          className="bg-white rounded-xl border border-rose-100 shadow-sm overflow-hidden">
-          <div className="flex items-center justify-between px-4 py-2 bg-rose-50/60 border-b border-rose-100">
-            <div className="flex items-center gap-2">
-              <FiAlertTriangle className="w-3.5 h-3.5 text-rose-500" />
-              <span className="text-xs font-black text-rose-700">Peringatan</span>
-              <span className="text-[9px] font-bold bg-rose-500 text-white px-1.5 py-0 rounded-full">{totalAlerts}</span>
+      {/* ── EXECUTIVE COMMAND HEADER ── */}
+      <header className="bg-white rounded-2xl border border-slate-200/80 shadow-sm p-5 md:p-6">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-full text-[11px] font-bold">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                Sistem Operasional Aktif
+              </span>
+              {activeClinic?.name && (
+                <span className="inline-flex items-center px-2.5 py-0.5 bg-slate-100 text-slate-700 rounded-full text-[11px] font-bold">
+                  {activeClinic.name}
+                </span>
+              )}
+              <span className="text-xs font-medium text-slate-500">{todayLabel}</span>
             </div>
+            <h1 className="text-2xl font-black text-slate-900 tracking-tight">
+              Pusat Kendali Operasional &mdash; {user?.name?.split(' ')[0]}
+            </h1>
+            <p className="text-xs text-slate-500">
+              Ringkasan real-time pelayanan pasien, farmasi, kesiapan dokter, keuangan, dan peringatan operasional klinik.
+            </p>
           </div>
-          <div className="flex border-b border-gray-100 px-3 gap-1 pt-1">
-            {[
-              { key: 'stock',       label: 'Stok',    count: criticalCount,  color: 'text-rose-600' },
-              { key: 'expiry',      label: 'Expired', count: expiryCount,    color: 'text-amber-600' },
-              { key: 'maintenance', label: 'Maint',    count: maintCount,     color: 'text-orange-600' },
-              { key: 'insurance',   label: 'Asuransi',       count: insCount,       color: 'text-purple-600' },
-            ].map((tab) => (
-              <button key={tab.key}
-                onClick={() => setAlertTab(tab.key as any)}
-                className={`flex items-center gap-1 px-2 py-1.5 text-[9px] font-bold uppercase tracking-wider border-b-2 transition-all ${
-                  alertTab === tab.key
-                    ? `border-primary ${tab.color}`
-                    : 'border-transparent text-gray-400 hover:text-gray-600'
-                }`}>
-                {tab.label}
-                {tab.count > 0 && (
-                  <span className={`text-[8px] font-black px-1 py-0 rounded-full ${
-                    alertTab === tab.key ? 'bg-primary/10 text-primary' : 'bg-gray-100 text-gray-500'
-                  }`}>{tab.count}</span>
-                )}
-              </button>
-            ))}
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              onClick={fetchStats}
+              disabled={refreshing}
+              className="inline-flex items-center gap-2 px-3.5 py-2.5 bg-white border border-slate-200 rounded-xl text-slate-700 hover:bg-slate-50 hover:border-slate-300 text-xs font-bold transition-all shadow-sm disabled:opacity-60"
+              title="Perbarui data dashboard"
+            >
+              <FiRefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+              <span>Refresh</span>
+            </button>
+            <Link
+              href="/admin/finance/reports/executive-summary"
+              className="inline-flex items-center gap-2 px-3.5 py-2.5 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold transition-all shadow-sm"
+            >
+              <FiBarChart2 className="w-3.5 h-3.5" />
+              <span>Laporan Eksekutif</span>
+            </Link>
+            <Link
+              href="/admin/transactions/registration"
+              className="inline-flex items-center gap-2 px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold transition-all shadow-sm shadow-indigo-200"
+            >
+              <FiPlus className="w-4 h-4" />
+              <span>Pendaftaran Baru</span>
+            </Link>
           </div>
-          <div className="p-3">
-            {alertTab === 'stock' && (
-              criticalCount === 0 ? (
-                <div className="flex items-center gap-2 py-2 text-emerald-600 text-[10px] font-semibold">
-                  <FiCheckCircle className="w-3 h-3" /> Stok aman
-                </div>
-              ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-                  {alerts.criticalStocks.map((s: any, i: number) => (
-                    <Link key={i} href="/admin/inventory"
-                      className="flex items-center justify-between p-2 rounded-lg bg-rose-50/50 border border-rose-100 hover:bg-rose-50 transition-all">
-                      <div className="min-w-0">
-                        <p className="text-[10px] font-bold text-gray-900 truncate">{s.productName}</p>
-                        <p className="text-[8px] text-gray-400">{s.productCode}</p>
-                      </div>
-                      <div className="text-right flex-shrink-0 ml-2">
-                        <p className={`text-xs font-black ${s.isCritical ? 'text-rose-600' : 'text-amber-600'}`}>{s.onHandQty}</p>
-                      </div>
-                    </Link>
-                  ))}
-                </div>
-              )
-            )}
-            {alertTab === 'expiry' && (
-              expiryCount === 0 ? (
-                <div className="flex items-center gap-2 py-2 text-emerald-600 text-[10px] font-semibold">
-                  <FiCheckCircle className="w-3 h-3" /> Tidak ada batch expired
-                </div>
-              ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-                  {alerts.expiringBatches.map((b: any, i: number) => (
-                    <Link key={i} href="/admin/inventory"
-                      className="flex items-center justify-between p-2 rounded-lg bg-amber-50/50 border border-amber-100 hover:bg-amber-50 transition-all">
-                      <div className="min-w-0">
-                        <p className="text-[10px] font-bold text-gray-900 truncate">{b.productName}</p>
-                        <p className="text-[8px] text-gray-400">Exp: {format(new Date(b.expiryDate), 'dd MMM yyyy')}</p>
-                      </div>
-                      <div className="text-right flex-shrink-0 ml-2">
-                        <p className="text-xs font-black text-amber-600">{b.daysLeft}h</p>
-                      </div>
-                    </Link>
-                  ))}
-                </div>
-              )
-            )}
-            {alertTab === 'maintenance' && (
-              maintCount === 0 ? (
-                <div className="flex items-center gap-2 py-2 text-emerald-600 text-[10px] font-semibold">
-                  <FiCheckCircle className="w-3 h-3" /> Maintenance aman
-                </div>
-              ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-                  {alerts.maintenanceOverdue.map((a: any, i: number) => (
-                    <Link key={i} href="/admin/assets/maintenance"
-                      className="flex items-center justify-between p-2 rounded-lg bg-orange-50/50 border border-orange-100 hover:bg-orange-50 transition-all">
-                      <div className="min-w-0">
-                        <p className="text-[10px] font-bold text-gray-900 truncate">{a.assetName}</p>
-                        <p className="text-[8px] text-gray-400">{a.assetCode}</p>
-                      </div>
-                      <div className="text-right flex-shrink-0 ml-2">
-                        <p className="text-xs font-black text-orange-600">{a.daysOverdue}h</p>
-                      </div>
-                    </Link>
-                  ))}
-                </div>
-              )
-            )}
-            {alertTab === 'insurance' && (
-              insCount === 0 ? (
-                <div className="flex items-center gap-2 py-2 text-emerald-600 text-[10px] font-semibold">
-                  <FiCheckCircle className="w-3 h-3" /> Asuransi aman
-                </div>
-              ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-                  {alerts.insuranceExpiring.map((ins: any, i: number) => (
-                    <Link key={i} href="/admin/assets/insurance"
-                      className="flex items-center justify-between p-2 rounded-lg bg-purple-50/50 border border-purple-100 hover:bg-purple-50 transition-all">
-                      <div className="min-w-0">
-                        <p className="text-[10px] font-bold text-gray-900 truncate">{ins.assetName}</p>
-                        <p className="text-[8px] text-gray-400">Exp: {format(new Date(ins.endDate), 'dd MMM yyyy')}</p>
-                      </div>
-                      <div className="text-right flex-shrink-0 ml-2">
-                        <p className="text-xs font-black text-purple-600">{ins.daysLeft}h</p>
-                      </div>
-                    </Link>
-                  ))}
-                </div>
-              )
-            )}
+        </div>
+      </header>
+
+      {/* ── ERROR BANNER ── */}
+      {errorMsg && (
+        <div className="bg-rose-50 border border-rose-200 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-3 text-rose-700">
+            <FiAlertCircle className="w-5 h-5 flex-shrink-0" />
+            <p className="text-sm font-semibold">{errorMsg}</p>
           </div>
-        </motion.div>
+          <button
+            onClick={fetchStats}
+            className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold transition-all self-start sm:self-auto"
+          >
+            Coba Lagi
+          </button>
+        </div>
       )}
 
-      {/* ── CHARTS ROW ── */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
-        <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.2 }}
-          className="lg:col-span-2 bg-white rounded-xl border border-gray-100 shadow-sm p-5">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-4">
-            <div>
-              <h3 className="text-xs font-black text-gray-900 tracking-tight">Performa Keuangan</h3>
-              <p className="text-[9px] font-semibold text-gray-400 uppercase tracking-widest mt-0.5">Berdasarkan Jurnal Akuntansi</p>
+      {/* ── RINGKASAN OPERASIONAL HARI INI ── */}
+      <section className="space-y-3">
+        <div className="flex items-center justify-between">
+          <h2 className="text-sm font-black text-slate-900 uppercase tracking-wider">Ringkasan Hari Ini</h2>
+          <span className="text-xs text-slate-400 font-medium">Klik kartu untuk membuka modul terkait</span>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-3.5">
+          {todayKpis.map((item, i) => {
+            const Icon = item.icon
+            return (
+              <Link
+                key={i}
+                href={item.href}
+                className="bg-white rounded-2xl border border-slate-200/80 shadow-sm p-4 hover:shadow-md hover:border-indigo-300 transition-all flex flex-col gap-3 group"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className={`w-9 h-9 ${item.iconBg} rounded-xl flex items-center justify-center flex-shrink-0`}>
+                    <Icon className={`w-4 h-4 ${item.iconColor}`} />
+                  </div>
+                  {item.trend && <TrendBadge trend={item.trend} />}
+                </div>
+                <div className="min-w-0">
+                  <p className="text-[11px] font-bold text-slate-500 leading-snug">{item.label}</p>
+                  <p className="text-lg font-black text-slate-900 tracking-tight mt-0.5 tabular-nums truncate group-hover:text-indigo-700 transition-colors">
+                    {item.value}
+                  </p>
+                  <p className="text-[11px] text-slate-400 mt-0.5 truncate">{item.sub}</p>
+                </div>
+              </Link>
+            )
+          })}
+        </div>
+      </section>
+
+      {/* ── PUSAT PERINGATAN OPERASIONAL ── */}
+      {totalAlerts > 0 ? (
+        <motion.section
+          initial={{ opacity: 0, y: 8 }}
+          animate={{ opacity: 1, y: 0 }}
+          className="bg-white rounded-2xl border border-rose-200/80 shadow-sm overflow-hidden"
+        >
+          <div className="px-5 py-3.5 bg-rose-50/70 border-b border-rose-100 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <div className="w-8 h-8 rounded-lg bg-rose-100 flex items-center justify-center">
+                <FiAlertTriangle className="w-4 h-4 text-rose-600" />
+              </div>
+              <div>
+                <h2 className="text-sm font-black text-rose-900 leading-tight">
+                  Perhatian Operasional &amp; Aset ({totalAlerts} item perlu ditinjau)
+                </h2>
+                <p className="text-[11px] text-rose-700/80">Segera tindak lanjuti stok kritis, obat mendekati kedaluwarsa, maintenance, atau asuransi aset.</p>
+              </div>
             </div>
-            <div className="flex p-0.5 bg-gray-50 rounded-lg border border-gray-100 gap-0.5">
-              {[{ id: 'week', label: 'Minggu' }, { id: 'month', label: 'Bulan' }, { id: 'year', label: 'Tahun' }].map((btn) => (
-                <button key={btn.id} onClick={() => setRange(btn.id)}
-                  className={`px-2 py-1 rounded-md text-[9px] font-bold uppercase tracking-wider transition-all ${
-                    range === btn.id ? 'bg-white text-primary shadow-sm border border-gray-100' : 'text-gray-400 hover:text-gray-600'
+          </div>
+
+          <div className="flex overflow-x-auto border-b border-slate-100 px-4 gap-1 bg-slate-50/40">
+            {[
+              { key: 'stock',       label: 'Stok Kritis',          count: criticalCount, icon: FiBox,      activeClass: 'border-rose-600 text-rose-700' },
+              { key: 'expiry',      label: 'Hampir Kedaluwarsa',   count: expiryCount,   icon: FiClock,    activeClass: 'border-amber-600 text-amber-700' },
+              { key: 'maintenance', label: 'Jadwal Maintenance',   count: maintCount,    icon: FiTool,     activeClass: 'border-orange-600 text-orange-700' },
+              { key: 'insurance',   label: 'Asuransi Aset',        count: insCount,      icon: FiShield,   activeClass: 'border-violet-600 text-violet-700' },
+            ].map((tab) => {
+              const TabIcon = tab.icon
+              const active = alertTab === tab.key
+              return (
+                <button
+                  key={tab.key}
+                  onClick={() => setAlertTab(tab.key as any)}
+                  className={`flex items-center gap-2 px-3.5 py-3 text-xs font-bold border-b-2 transition-all whitespace-nowrap ${
+                    active
+                      ? tab.activeClass
+                      : 'border-transparent text-slate-500 hover:text-slate-700'
+                  }`}
+                >
+                  <TabIcon className="w-3.5 h-3.5" />
+                  {tab.label}
+                  <span className={`text-[11px] font-black px-2 py-0.5 rounded-full ${
+                    active ? 'bg-slate-900 text-white' : 'bg-slate-200/70 text-slate-600'
                   }`}>
+                    {tab.count}
+                  </span>
+                </button>
+              )
+            })}
+          </div>
+
+          <div className="p-4">
+            {alertTab === 'stock' && (
+              criticalCount === 0 ? (
+                <div className="flex items-center gap-2 py-3 px-2 text-emerald-700 text-xs font-semibold">
+                  <FiCheckCircle className="w-4 h-4" /> Tidak ada stok kritis saat ini.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                  {alerts.criticalStocks.map((s: any, i: number) => (
+                    <Link
+                      key={i}
+                      href="/admin/inventory"
+                      className="flex items-center justify-between p-3 rounded-xl bg-rose-50/40 border border-rose-100 hover:bg-rose-50 transition-all"
+                    >
+                      <div className="min-w-0">
+                        <p className="text-xs font-bold text-slate-900 truncate">{s.productName}</p>
+                        <p className="text-[11px] text-slate-500">{s.productCode}</p>
+                      </div>
+                      <div className="text-right flex-shrink-0 ml-3">
+                        <p className={`text-sm font-black tabular-nums ${s.isCritical ? 'text-rose-600' : 'text-amber-600'}`}>
+                          {s.onHandQty}
+                        </p>
+                        <p className="text-[10px] font-semibold text-slate-400">Sisa stok</p>
+                      </div>
+                    </Link>
+                  ))}
+                </div>
+              )
+            )}
+
+            {alertTab === 'expiry' && (
+              expiryCount === 0 ? (
+                <div className="flex items-center gap-2 py-3 px-2 text-emerald-700 text-xs font-semibold">
+                  <FiCheckCircle className="w-4 h-4" /> Tidak ada batch yang mendekati kedaluwarsa.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                  {alerts.expiringBatches.map((b: any, i: number) => (
+                    <Link
+                      key={i}
+                      href="/admin/inventory/expired"
+                      className="flex items-center justify-between p-3 rounded-xl bg-amber-50/40 border border-amber-100 hover:bg-amber-50 transition-all"
+                    >
+                      <div className="min-w-0">
+                        <p className="text-xs font-bold text-slate-900 truncate">{b.productName}</p>
+                        <p className="text-[11px] text-slate-500">
+                          Exp: {format(new Date(b.expiryDate), 'dd MMM yyyy', { locale: localeId })}
+                        </p>
+                      </div>
+                      <div className="text-right flex-shrink-0 ml-3">
+                        <p className="text-sm font-black text-amber-700 tabular-nums">{b.daysLeft} hari</p>
+                        <p className="text-[10px] font-semibold text-slate-400">Tersisa</p>
+                      </div>
+                    </Link>
+                  ))}
+                </div>
+              )
+            )}
+
+            {alertTab === 'maintenance' && (
+              maintCount === 0 ? (
+                <div className="flex items-center gap-2 py-3 px-2 text-emerald-700 text-xs font-semibold">
+                  <FiCheckCircle className="w-4 h-4" /> Seluruh jadwal maintenance aset terpantau aman.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                  {alerts.maintenanceOverdue.map((a: any, i: number) => (
+                    <Link
+                      key={i}
+                      href="/admin/assets/maintenance"
+                      className="flex items-center justify-between p-3 rounded-xl bg-orange-50/40 border border-orange-100 hover:bg-orange-50 transition-all"
+                    >
+                      <div className="min-w-0">
+                        <p className="text-xs font-bold text-slate-900 truncate">{a.assetName}</p>
+                        <p className="text-[11px] text-slate-500">{a.assetCode}</p>
+                      </div>
+                      <div className="text-right flex-shrink-0 ml-3">
+                        <p className="text-sm font-black text-orange-700 tabular-nums">+{a.daysOverdue} hari</p>
+                        <p className="text-[10px] font-semibold text-slate-400">Terlambat</p>
+                      </div>
+                    </Link>
+                  ))}
+                </div>
+              )
+            )}
+
+            {alertTab === 'insurance' && (
+              insCount === 0 ? (
+                <div className="flex items-center gap-2 py-3 px-2 text-emerald-700 text-xs font-semibold">
+                  <FiCheckCircle className="w-4 h-4" /> Seluruh polis asuransi aset masih aktif.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                  {alerts.insuranceExpiring.map((ins: any, i: number) => (
+                    <Link
+                      key={i}
+                      href="/admin/assets/insurance"
+                      className="flex items-center justify-between p-3 rounded-xl bg-violet-50/40 border border-violet-100 hover:bg-violet-50 transition-all"
+                    >
+                      <div className="min-w-0">
+                        <p className="text-xs font-bold text-slate-900 truncate">{ins.assetName}</p>
+                        <p className="text-[11px] text-slate-500">
+                          Berakhir: {format(new Date(ins.endDate), 'dd MMM yyyy', { locale: localeId })}
+                        </p>
+                      </div>
+                      <div className="text-right flex-shrink-0 ml-3">
+                        <p className="text-sm font-black text-violet-700 tabular-nums">{ins.daysLeft} hari</p>
+                        <p className="text-[10px] font-semibold text-slate-400">Tersisa</p>
+                      </div>
+                    </Link>
+                  ))}
+                </div>
+              )
+            )}
+          </div>
+        </motion.section>
+      ) : (
+        <div className="bg-emerald-50/70 border border-emerald-200 rounded-2xl px-5 py-3.5 flex items-center gap-3">
+          <FiCheckCircle className="w-5 h-5 text-emerald-600 flex-shrink-0" />
+          <p className="text-xs font-bold text-emerald-800">
+            Seluruh indikator stok, masa kedaluwarsa obat, maintenance, dan asuransi aset dalam kondisi aman.
+          </p>
+        </div>
+      )}
+
+      {/* ── CHARTS & DOKTER ON DUTY ── */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+        {/* Financial Performance */}
+        <motion.div
+          initial={{ opacity: 0, y: 10 }}
+          animate={{ opacity: 1, y: 0 }}
+          className="lg:col-span-2 bg-white rounded-2xl border border-slate-200/80 shadow-sm p-5 md:p-6 flex flex-col gap-5"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-black text-slate-900">Performa Keuangan ({rangeLabel})</h2>
+              <p className="text-xs text-slate-500 mt-0.5">Sumber data valid dari Jurnal Akuntansi (General Ledger)</p>
+            </div>
+            <div className="inline-flex p-1 bg-slate-100 rounded-xl border border-slate-200/70 self-start sm:self-auto">
+              {[
+                { id: 'week', label: '7 Hari' },
+                { id: 'month', label: '30 Hari' },
+                { id: 'year', label: 'Tahun Ini' },
+              ].map((btn) => (
+                <button
+                  key={btn.id}
+                  onClick={() => setRange(btn.id as any)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
+                    range === btn.id
+                      ? 'bg-white text-indigo-700 shadow-sm'
+                      : 'text-slate-500 hover:text-slate-800'
+                  }`}
+                >
                   {btn.label}
                 </button>
               ))}
             </div>
           </div>
-          <div className="h-[240px] w-full">
-            {isClient && data?.financialTrend ? (
-              <ResponsiveContainer width="100%" height="100%" minWidth={0} initialDimension={{ width: 600, height: 240 }}>
-                <AreaChart data={data.financialTrend} margin={{ top: 5, right: 5, left: 0, bottom: 5 }}>
+
+          {/* Period KPI strip */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="p-3.5 rounded-xl bg-emerald-50/60 border border-emerald-100">
+              <p className="text-[11px] font-bold text-emerald-700 uppercase tracking-wider">Total Pendapatan</p>
+              <p className="text-lg font-black text-emerald-900 mt-1 tabular-nums">{formatRupiah(periodTotals.revenue)}</p>
+            </div>
+            <div className="p-3.5 rounded-xl bg-rose-50/60 border border-rose-100">
+              <p className="text-[11px] font-bold text-rose-700 uppercase tracking-wider">Total Beban / Biaya</p>
+              <p className="text-lg font-black text-rose-900 mt-1 tabular-nums">{formatRupiah(periodTotals.expense)}</p>
+            </div>
+            <div className={`p-3.5 rounded-xl border ${
+              periodTotals.profit >= 0
+                ? 'bg-indigo-50/60 border-indigo-100'
+                : 'bg-amber-50/60 border-amber-100'
+            }`}>
+              <p className={`text-[11px] font-bold uppercase tracking-wider ${
+                periodTotals.profit >= 0 ? 'text-indigo-700' : 'text-amber-700'
+              }`}>
+                {periodTotals.profit >= 0 ? 'Laba Bersih Periode' : 'Rugi Bersih Periode'}
+              </p>
+              <p className={`text-lg font-black mt-1 tabular-nums ${
+                periodTotals.profit >= 0 ? 'text-indigo-900' : 'text-amber-900'
+              }`}>
+                {formatRupiah(periodTotals.profit)}
+              </p>
+            </div>
+          </div>
+
+          <div className="h-[260px] w-full">
+            {isClient && data?.financialTrend?.length > 0 ? (
+              <ResponsiveContainer width="100%" height="100%" minWidth={0} initialDimension={{ width: 600, height: 260 }}>
+                <AreaChart data={data.financialTrend} margin={{ top: 8, right: 10, left: 0, bottom: 0 }}>
                   <defs>
                     <linearGradient id="colorRev" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#10b981" stopOpacity={0.12} />
-                      <stop offset="95%" stopColor="#10b981" stopOpacity={0} />
+                      <stop offset="5%" stopColor="#059669" stopOpacity={0.18} />
+                      <stop offset="95%" stopColor="#059669" stopOpacity={0} />
                     </linearGradient>
                     <linearGradient id="colorExp" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#f43f5e" stopOpacity={0.12} />
-                      <stop offset="95%" stopColor="#f43f5e" stopOpacity={0} />
+                      <stop offset="5%" stopColor="#e11d48" stopOpacity={0.16} />
+                      <stop offset="95%" stopColor="#e11d48" stopOpacity={0} />
                     </linearGradient>
                   </defs>
-                  <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f3f4f6" />
-                  <XAxis dataKey="label" axisLine={false} tickLine={false}
-                    tick={{ fontSize: 10, fontWeight: 700, fill: '#9ca3af' }} dy={10} />
-                  <YAxis axisLine={false} tickLine={false}
-                    tick={{ fontSize: 10, fontWeight: 700, fill: '#9ca3af' }}
-                    tickFormatter={(val) => {
-                      if (val >= 1000000) return `${(val / 1000000).toFixed(1)}jt`
-                      if (val >= 1000) return `${(val / 1000).toFixed(0)}rb`
-                      return `${val}`
-                    }} width={50} />
+                  <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e2e8f0" />
+                  <XAxis
+                    dataKey="label"
+                    axisLine={false}
+                    tickLine={false}
+                    tick={{ fontSize: 11, fontWeight: 600, fill: '#64748b' }}
+                    dy={8}
+                  />
+                  <YAxis
+                    axisLine={false}
+                    tickLine={false}
+                    tick={{ fontSize: 11, fontWeight: 600, fill: '#64748b' }}
+                    tickFormatter={formatAxisCompact}
+                    width={54}
+                  />
                   <Tooltip
                     content={({ active, payload, label: lbl }) => {
                       if (!active || !payload?.length) return null
@@ -823,27 +976,27 @@ export default function AdminDashboard() {
                       const exp = Number(payload[1]?.value) || 0
                       const profit = rev - exp
                       return (
-                        <div className="bg-white p-4 rounded-2xl shadow-xl border border-gray-100 min-w-[200px]">
-                          <p className="text-[10px] font-bold text-gray-400 uppercase tracking-widest mb-3">{lbl}</p>
-                          <div className="space-y-2">
-                            <div className="flex justify-between items-center gap-8">
-                              <div className="flex items-center gap-1.5">
-                                <div className="w-2 h-2 rounded-full bg-emerald-500" />
-                                <span className="text-[11px] font-semibold text-gray-600">Pendapatan</span>
-                              </div>
-                              <span className="text-xs font-black text-gray-900">Rp {rev.toLocaleString()}</span>
+                        <div className="bg-white p-4 rounded-xl shadow-xl border border-slate-200 min-w-[220px]">
+                          <p className="text-xs font-black text-slate-900 mb-3 pb-2 border-b border-slate-100">{lbl}</p>
+                          <div className="space-y-2 text-xs">
+                            <div className="flex justify-between items-center gap-6">
+                              <span className="flex items-center gap-2 text-slate-600 font-semibold">
+                                <span className="w-2.5 h-2.5 rounded-full bg-emerald-600" />
+                                Pendapatan
+                              </span>
+                              <span className="font-bold text-slate-900 tabular-nums">{formatRupiah(rev)}</span>
                             </div>
-                            <div className="flex justify-between items-center gap-8">
-                              <div className="flex items-center gap-1.5">
-                                <div className="w-2 h-2 rounded-full bg-rose-500" />
-                                <span className="text-[11px] font-semibold text-gray-600">Pengeluaran</span>
-                              </div>
-                              <span className="text-xs font-black text-gray-900">Rp {exp.toLocaleString()}</span>
+                            <div className="flex justify-between items-center gap-6">
+                              <span className="flex items-center gap-2 text-slate-600 font-semibold">
+                                <span className="w-2.5 h-2.5 rounded-full bg-rose-600" />
+                                Beban
+                              </span>
+                              <span className="font-bold text-slate-900 tabular-nums">{formatRupiah(exp)}</span>
                             </div>
-                            <div className="pt-2 border-t border-gray-100 flex justify-between items-center">
-                              <span className="text-[11px] font-bold text-indigo-600">Net Profit</span>
-                              <span className={`text-sm font-black ${profit >= 0 ? 'text-emerald-500' : 'text-rose-500'}`}>
-                                Rp {profit.toLocaleString()}
+                            <div className="pt-2 border-t border-slate-100 flex justify-between items-center">
+                              <span className="font-bold text-indigo-700">Laba / Rugi</span>
+                              <span className={`font-black tabular-nums ${profit >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
+                                {formatRupiah(profit)}
                               </span>
                             </div>
                           </div>
@@ -851,169 +1004,247 @@ export default function AdminDashboard() {
                       )
                     }}
                   />
-                  <Legend verticalAlign="top" align="right"
+                  <Legend
+                    verticalAlign="top"
+                    align="right"
                     content={({ payload }) => (
-                      <div className="flex gap-4 mb-4 justify-end">
+                      <div className="flex gap-5 mb-2 justify-end">
                         {payload?.map((entry: any, i: number) => (
-                          <div key={i} className="flex items-center gap-1.5">
-                            <div className="w-2 h-2 rounded-full" style={{ backgroundColor: entry.color }} />
-                            <span className="text-[10px] font-bold text-gray-500 uppercase tracking-wide">
-                              {entry.value === 'revenue' ? 'Pendapatan' : 'Pengeluaran'}
+                          <div key={i} className="flex items-center gap-2">
+                            <span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: entry.color }} />
+                            <span className="text-xs font-bold text-slate-600">
+                              {entry.value === 'revenue' ? 'Pendapatan' : 'Beban / Biaya'}
                             </span>
                           </div>
                         ))}
                       </div>
                     )}
                   />
-                  <Area name="revenue" type="monotone" dataKey="revenue" stroke="#10b981" strokeWidth={2.5} fill="url(#colorRev)" animationDuration={1200} />
-                  <Area name="expense" type="monotone" dataKey="expense" stroke="#f43f5e" strokeWidth={2.5} fill="url(#colorExp)" animationDuration={1200} />
+                  <Area name="revenue" type="monotone" dataKey="revenue" stroke="#059669" strokeWidth={2.5} fill="url(#colorRev)" />
+                  <Area name="expense" type="monotone" dataKey="expense" stroke="#e11d48" strokeWidth={2.5} fill="url(#colorExp)" />
                 </AreaChart>
               </ResponsiveContainer>
             ) : (
-              <div className="h-full flex items-center justify-center text-gray-300 text-xs font-semibold uppercase tracking-widest">
-                {isClient ? 'Data tidak tersedia' : 'Mempersiapkan grafik...'}
+              <div className="h-full flex items-center justify-center text-slate-400 text-xs font-semibold">
+                {isClient ? 'Belum ada data jurnal pada periode ini' : 'Menyiapkan grafik...'}
               </div>
             )}
           </div>
         </motion.div>
 
-        {/* Doctor Monitoring */}
-        <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.4 }}
-          className="bg-white rounded-2xl border border-gray-100 shadow-sm p-5 flex flex-col">
-          <div className="flex items-center justify-between mb-4">
+        {/* Doctor On Duty */}
+        <motion.div
+          initial={{ opacity: 0, y: 10 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ delay: 0.08 }}
+          className="bg-white rounded-2xl border border-slate-200/80 shadow-sm p-5 md:p-6 flex flex-col"
+        >
+          <div className="flex items-start justify-between gap-2 pb-4 border-b border-slate-100">
             <div>
-              <h3 className="text-sm font-black text-gray-900 flex items-center gap-2">
-                <FiUsers className="w-4 h-4 text-primary" /> Dokter Hari Ini
-              </h3>
-              <p className="text-[10px] font-semibold text-gray-400 mt-0.5">{format(new Date(), 'dd MMM yyyy', { locale: id })}</p>
+              <h2 className="text-sm font-black text-slate-900 flex items-center gap-2">
+                <FiUsers className="w-4 h-4 text-indigo-600" />
+                Dokter Bertugas Hari Ini
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">{format(new Date(), 'dd MMMM yyyy', { locale: localeId })}</p>
             </div>
-            <div className="flex items-center gap-1.5 px-2.5 py-1 bg-emerald-50 rounded-lg border border-emerald-100">
-              <div className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-              <span className="text-[10px] font-bold text-emerald-600">
-                {data?.dutyStatus?.filter((d: any) => d.isOnDuty).length || 0} On Duty
-              </span>
-            </div>
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-emerald-50 border border-emerald-200 rounded-full text-[11px] font-bold text-emerald-700 whitespace-nowrap">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+              {onDutyDoctors.length} Aktif
+            </span>
           </div>
-          <div className="flex-1 space-y-1.5 overflow-y-auto max-h-[260px] pr-1">
-            {data?.dutyStatus?.filter((doc: any) => doc.isOnDuty).map((doc: any) => (
-              <div key={doc.id} className="flex items-center gap-3 p-2.5 rounded-xl hover:bg-gray-50 transition-all group">
-                <div className="relative flex-shrink-0">
-                  <div className="w-9 h-9 bg-gray-100 rounded-xl overflow-hidden border border-gray-100">
-                    {doc.photo ? (
-                      <img src={`${process.env.NEXT_PUBLIC_API_URL}${doc.photo}`} alt=""
-                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300" />
-                    ) : (
-                      <div className="w-full h-full flex items-center justify-center font-black text-gray-300 text-sm">{doc.name[0]}</div>
-                    )}
+
+          <div className="flex-1 divide-y divide-slate-100 overflow-y-auto max-h-[310px] my-2 pr-1">
+            {onDutyDoctors.length > 0 ? (
+              onDutyDoctors.map((doc: any) => (
+                <div key={doc.id} className="flex items-center gap-3 py-3">
+                  <div className="relative flex-shrink-0">
+                    <div className="w-10 h-10 bg-slate-100 rounded-xl overflow-hidden border border-slate-200">
+                      {doc.photo ? (
+                        <img
+                          src={`${process.env.NEXT_PUBLIC_API_URL}${doc.photo}`}
+                          alt={doc.name}
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <div className="w-full h-full flex items-center justify-center font-black text-slate-400 text-sm">
+                          {doc.name?.[0] || 'D'}
+                        </div>
+                      )}
+                    </div>
+                    <span className="absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-white bg-emerald-500" />
                   </div>
-                  <div className={`absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-white ${doc.isOnDuty ? 'bg-emerald-500' : 'bg-gray-300'}`}>
-                    {doc.isOnDuty && <div className="w-full h-full bg-emerald-500 rounded-full animate-ping opacity-60" />}
+                  <div className="flex-1 min-w-0">
+                    <h4 className="text-xs font-bold text-slate-900 truncate">{doc.name}</h4>
+                    <p className="text-[11px] text-slate-500 truncate">{doc.specialization || 'Dokter Umum'}</p>
+                    <div className="flex items-center gap-2 mt-1 flex-wrap text-[11px] text-slate-500">
+                      {doc.schedule && (
+                        <span className="inline-flex items-center gap-1 font-semibold text-slate-600">
+                          <FiClock className="w-3 h-3 text-indigo-500" />
+                          {doc.schedule.startTime}–{doc.schedule.endTime}
+                        </span>
+                      )}
+                      {doc.clinic?.name && (
+                        <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-semibold text-[10px] truncate max-w-[110px]">
+                          {doc.clinic.name}
+                        </span>
+                      )}
+                    </div>
                   </div>
                 </div>
-                <div className="flex-1 min-w-0">
-                  <h4 className="text-xs font-bold text-gray-900 truncate leading-tight">{doc.name}</h4>
-                  <p className="text-[10px] text-gray-400 truncate">{doc.specialization}</p>
-                  <div className="flex items-center gap-1.5 mt-1 flex-wrap">
-                    <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded-md uppercase ${
-                      doc.isOnDuty ? 'bg-emerald-50 text-emerald-600' : 'bg-gray-100 text-gray-400'
-                    }`}>{doc.isOnDuty ? 'On Duty' : 'Off'}</span>
-                    {doc.isOnDuty && doc.schedule && (
-                      <span className="text-[9px] text-gray-400">{doc.schedule.startTime}–{doc.schedule.endTime}</span>
-                    )}
-                    {doc.isOnDuty && doc.clinic && (
-                      <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-md bg-primary/8 text-primary border border-primary/15 truncate max-w-[90px]" title={doc.clinic.name}>
-                        📍 {doc.clinic.name}
-                      </span>
-                    )}
-                  </div>
-                </div>
-              </div>
-            ))}
-            {(!data?.dutyStatus || data.dutyStatus.filter((doc: any) => doc.isOnDuty).length === 0) && (
-              <div className="flex flex-col items-center justify-center py-8 text-gray-300">
-                <FiUsers className="w-8 h-8 mb-2" />
-                <p className="text-xs font-semibold">Tidak ada data dokter</p>
+              ))
+            ) : (
+              <div className="flex flex-col items-center justify-center py-12 text-slate-400 gap-2">
+                <FiUsers className="w-8 h-8 text-slate-300" />
+                <p className="text-xs font-semibold">Belum ada jadwal dokter aktif hari ini</p>
               </div>
             )}
           </div>
-          <Link href="/admin/master/doctors"
-            className="mt-4 flex items-center justify-center gap-2 py-2.5 bg-gray-900 hover:bg-gray-800 text-white rounded-xl text-[10px] font-bold uppercase tracking-widest transition-all active:scale-95">
-            Kelola Jadwal <FiChevronRight className="w-3 h-3" />
+
+          <Link
+            href="/admin/master/schedules"
+            className="mt-2 flex items-center justify-center gap-2 py-2.5 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold transition-all"
+          >
+            Kelola Jadwal Dokter <FiChevronRight className="w-4 h-4" />
           </Link>
         </motion.div>
       </div>
 
-      {/* ── RECENT REGISTRATIONS ── */}
-      <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.5 }}
-        className="bg-white rounded-2xl border border-gray-100 shadow-sm p-6">
-        <div className="flex items-center justify-between mb-5">
-          <div>
-            <h3 className="text-sm font-black text-gray-900">Pendaftaran Terakhir</h3>
-            <p className="text-[10px] font-semibold text-gray-400 uppercase tracking-widest mt-0.5">Aktivitas operasional terkini</p>
+      {/* ── RINGKASAN KINERJA AKUMULATIF ── */}
+      {data?.summary?.length > 0 && (
+        <section className="space-y-3">
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-black text-slate-900 uppercase tracking-wider">Ringkasan Kinerja Akumulatif</h2>
+            <span className="text-xs text-slate-400 font-medium">Total posisi pasien, laba, aset &amp; stok</span>
           </div>
-          <Link href="/admin/transactions/registration"
-            className="flex items-center gap-1.5 text-[10px] font-bold text-primary uppercase tracking-widest hover:gap-2.5 transition-all">
-            Lihat Semua <FiChevronRight className="w-3 h-3" />
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            {data.summary.map((stat: any, index: number) => (
+              <StatCard key={index} stat={stat} index={index} isClient={isClient} />
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* ── AKSES CEPAT MODUL ── */}
+      {user?.role !== 'ADMIN' && <QuickShortcuts user={user} />}
+
+      {/* ── PENDAFTARAN TERAKHIR (Hospital Table + Mobile Cards) ── */}
+      <motion.section
+        initial={{ opacity: 0, y: 12 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ delay: 0.12 }}
+        className="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden"
+      >
+        <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between gap-4">
+          <div>
+            <h2 className="text-sm font-black text-slate-900">Aktivitas Pendaftaran Terakhir</h2>
+            <p className="text-xs text-slate-500 mt-0.5">Monitoring kunjungan pasien terbaru secara real-time</p>
+          </div>
+          <Link
+            href="/admin/transactions/registration"
+            className="inline-flex items-center gap-1.5 text-xs font-bold text-indigo-600 hover:text-indigo-800 whitespace-nowrap"
+          >
+            Lihat Semua <FiChevronRight className="w-4 h-4" />
           </Link>
         </div>
+
         {data?.recentRegistrations && data.recentRegistrations.length > 0 ? (
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-            {data.recentRegistrations.map((reg: any) => {
-              const statusColor: Record<string, string> = {
-                completed:  'bg-emerald-50 text-emerald-600',
-                waiting:    'bg-amber-50 text-amber-600',
-                cancelled:  'bg-rose-50 text-rose-500',
-                in_progress:'bg-sky-50 text-sky-600',
-              }
-              const visitColor: Record<string, string> = {
-                bpjs:        'bg-blue-50 text-blue-600',
-                umum:        'bg-indigo-50 text-indigo-600',
-                asuransi:    'bg-purple-50 text-purple-600',
-                appointment: 'bg-violet-50 text-violet-600',
-                walkin:      'bg-teal-50 text-teal-600',
-                'walk-in':   'bg-teal-50 text-teal-600',
-              }
-              return (
-                <div key={reg.id}
-                  className="flex items-start gap-3 p-4 rounded-xl bg-gray-50/60 border border-gray-100 hover:bg-white hover:shadow-md hover:border-gray-200 transition-all group">
-                  <div className="w-9 h-9 bg-white rounded-xl flex items-center justify-center font-black text-base text-gray-200 group-hover:text-primary transition-colors border border-gray-100 flex-shrink-0">
-                    {reg.patient?.name?.[0]}
-                  </div>
-                  <div className="flex-1 min-w-0">
+          <>
+            {/* Desktop Table */}
+            <div className="hidden md:block overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="bg-slate-50/80 border-b border-slate-100 text-[11px] font-bold text-slate-500 uppercase tracking-wider">
+                    <th className="px-6 py-3">No. RM</th>
+                    <th className="px-4 py-3">Nama Pasien</th>
+                    <th className="px-4 py-3">Poli &amp; Dokter</th>
+                    <th className="px-4 py-3">Tipe / Penjamin</th>
+                    <th className="px-4 py-3">Waktu Daftar</th>
+                    <th className="px-6 py-3 text-right">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-sm">
+                  {data.recentRegistrations.map((reg: any) => {
+                    const st = formatStatusLabel(reg.status)
+                    const vt = formatVisitBadge(reg.visitType)
+                    return (
+                      <tr key={reg.id} className="hover:bg-slate-50/80 transition-colors">
+                        <td className="px-6 py-3.5 font-mono text-xs font-bold text-slate-600 whitespace-nowrap">
+                          {reg.patient?.medicalRecordNo || '-'}
+                        </td>
+                        <td className="px-4 py-3.5">
+                          <p className="text-xs font-bold text-slate-900">{reg.patient?.name || '-'}</p>
+                          {reg.clinic?.code && (
+                            <p className="text-[11px] text-slate-400">Cabang {reg.clinic.code}</p>
+                          )}
+                        </td>
+                        <td className="px-4 py-3.5">
+                          <p className="text-xs font-semibold text-slate-800">{reg.department?.name || 'Poli Umum'}</p>
+                          <p className="text-[11px] text-slate-500">{reg.doctor?.name || '-'}</p>
+                        </td>
+                        <td className="px-4 py-3.5">
+                          <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${vt.className}`}>
+                            {vt.label}
+                          </span>
+                        </td>
+                        <td className="px-4 py-3.5 text-xs text-slate-600 whitespace-nowrap tabular-nums">
+                          {reg.registrationDate && !isNaN(new Date(reg.registrationDate).getTime())
+                            ? format(new Date(reg.registrationDate), 'dd MMM yyyy, HH:mm', { locale: localeId })
+                            : '-'}
+                        </td>
+                        <td className="px-6 py-3.5 text-right">
+                          <span className={`inline-flex items-center px-2.5 py-1 rounded-full text-[11px] font-bold border ${st.className}`}>
+                            {st.label}
+                          </span>
+                        </td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Mobile Cards */}
+            <div className="md:hidden divide-y divide-slate-100">
+              {data.recentRegistrations.map((reg: any) => {
+                const st = formatStatusLabel(reg.status)
+                const vt = formatVisitBadge(reg.visitType)
+                return (
+                  <div key={reg.id} className="p-4 space-y-2">
                     <div className="flex items-start justify-between gap-2">
-                      <h4 className="text-xs font-bold text-gray-900 truncate">{reg.patient?.name}</h4>
-                      <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded-md flex-shrink-0 ${statusColor[reg.status] || 'bg-gray-100 text-gray-500'}`}>
-                        {reg.status}
+                      <div className="min-w-0">
+                        <p className="text-sm font-bold text-slate-900 truncate">{reg.patient?.name}</p>
+                        <p className="text-xs text-slate-500 font-mono">RM: {reg.patient?.medicalRecordNo}</p>
+                      </div>
+                      <span className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border flex-shrink-0 ${st.className}`}>
+                        {st.label}
                       </span>
                     </div>
-                    <p className="text-[10px] text-gray-400">RM: {reg.patient?.medicalRecordNo}</p>
-                    <div className="flex items-center gap-2 mt-1.5 flex-wrap">
-                      {reg.doctor && (
-                        <span className="text-[9px] text-gray-500 truncate max-w-[100px]">{reg.doctor.name}</span>
-                      )}
-                      {reg.department && (
-                        <span className="text-[9px] bg-gray-100 text-gray-500 px-1.5 py-0.5 rounded-md truncate max-w-[80px]">{reg.department.name}</span>
-                      )}
-                      <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded-md ${visitColor[reg.visitType?.toLowerCase()] || 'bg-gray-100 text-gray-500'}`}>
-                        {reg.visitType}
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
+                      <span>{reg.doctor?.name || '-'}</span>
+                      <span className="text-slate-300">&bull;</span>
+                      <span>{reg.department?.name || 'Poli Umum'}</span>
+                      <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${vt.className}`}>
+                        {vt.label}
                       </span>
                     </div>
-                    <p className="text-[9px] text-gray-300 mt-1">
-                      {format(new Date(reg.registrationDate), 'dd MMM yyyy HH:mm')}
-                      {reg.clinic && ` · ${reg.clinic.code}`}
+                    <p className="text-[11px] text-slate-400">
+                      {reg.registrationDate && !isNaN(new Date(reg.registrationDate).getTime())
+                        ? format(new Date(reg.registrationDate), 'dd MMM yyyy, HH:mm', { locale: localeId })
+                        : '-'}
+                      {reg.clinic?.code ? ` · ${reg.clinic.code}` : ''}
                     </p>
                   </div>
-                </div>
-              )
-            })}
-          </div>
+                )
+              })}
+            </div>
+          </>
         ) : (
-          <div className="flex flex-col items-center justify-center py-10 text-gray-300">
-            <FiCalendar className="w-10 h-10 mb-2" />
-            <p className="text-xs font-semibold">Belum ada pendaftaran</p>
+          <div className="flex flex-col items-center justify-center py-14 text-slate-400 gap-2">
+            <FiCalendar className="w-9 h-9 text-slate-300" />
+            <p className="text-sm font-semibold">Belum ada aktivitas pendaftaran</p>
           </div>
         )}
-      </motion.div>
+      </motion.section>
 
     </div>
   )
