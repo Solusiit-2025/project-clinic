@@ -495,7 +495,8 @@ function normalizeGenderToLP(raw?: string | null): 'L' | 'P' | null {
  */
 export const getLbkReport = async (req: Request, res: Response) => {
   try {
-    const { startDate, endDate, clinicId } = req.query;
+    const { startDate, endDate, clinicId, lang } = req.query;
+    const preferId = String(lang || '').toLowerCase() === 'id';
     const currentClinicId = (req as any).clinicId;
     const isAdminView = (req as any).isAdminView;
 
@@ -872,7 +873,9 @@ export const getLbkReport = async (req: Request, res: Response) => {
 
     const processIcdForRecord = (r: any, icd: any) => {
       const icdCode = icd.code || 'Unknown';
-      const icdName = icd.nameId || icd.nameEn || 'Unknown';
+      const icdName = preferId
+        ? (icd.nameId || icd.nameEn || 'Unknown')
+        : (icd.nameEn || icd.nameId || 'Unknown');
       const normalizedGender = normalizeGenderToLP(r.patient?.gender);
       const gender: 'L' | 'P' = normalizedGender || 'P';
       const ageGroup = getAgeGroup(r.patient?.dateOfBirth, r.recordDate);
@@ -897,6 +900,8 @@ export const getLbkReport = async (req: Request, res: Response) => {
         morbidityMap.set(icdCode, {
           icdCode,
           icdName,
+          icdNameEn: icd.nameEn || '',
+          icdNameId: icd.nameId || '',
           kasusBaru: 0,
           kasusLama: 0,
           totalL: 0,

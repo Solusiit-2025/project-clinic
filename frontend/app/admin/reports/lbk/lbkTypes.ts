@@ -80,6 +80,8 @@ export interface LbkData {
 export interface MorbidityItem {
   icdCode: string
   icdName: string
+  icdNameEn?: string
+  icdNameId?: string
   kasusBaru: number
   kasusLama: number
   totalL?: number

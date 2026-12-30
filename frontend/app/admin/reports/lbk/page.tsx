@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect, Fragment, useCallback } from 'react'
+import { useState, useEffect, useMemo, Fragment, useCallback } from 'react'
 import { Card } from '@/components/ui/Card'
 import { toast } from 'react-hot-toast'
 import api from '@/lib/api'
@@ -48,7 +48,24 @@ export default function LbkReportPage() {
   const [pdfLoading, setPdfLoading] = useState(false)
   const [printLoading, setPrintLoading] = useState(false)
   const [showMissingDob, setShowMissingDob] = useState(false)
-  const [data, setData] = useState<LbkData | null>(null)
+  const [rawData, setRawData] = useState<LbkData | null>(null)
+  const [icdLang, setIcdLang] = useState<'en' | 'id'>('en')
+
+  const data = useMemo<LbkData | null>(() => {
+    if (!rawData) return null
+    const mapItem = (item: any) => ({
+      ...item,
+      icdName:
+        icdLang === 'en'
+          ? item.icdNameEn || item.icdName || item.icdNameId || 'Unknown'
+          : item.icdNameId || item.icdName || item.icdNameEn || 'Unknown',
+    })
+    return {
+      ...rawData,
+      morbidity: (rawData.morbidity || []).map(mapItem),
+      topDiseases: (rawData.topDiseases || []).map(mapItem),
+    }
+  }, [rawData, icdLang])
 
   const today = new Date()
   const firstDay = formatLocalDateInput(new Date(today.getFullYear(), today.getMonth(), 1))
@@ -57,17 +74,26 @@ export default function LbkReportPage() {
   const [startDate, setStartDate] = useState(firstDay)
   const [endDate, setEndDate] = useState(lastDay)
 
-  const fetchReport = useCallback(async () => {
+  const fetchReport = useCallback(async (overrideLang?: 'en' | 'id') => {
     try {
       setLoading(true)
-      const res = await api.get('/reports/lbk', { params: { startDate, endDate } })
-      setData(res.data)
+      const langParam = overrideLang || icdLang
+      const res = await api.get('/reports/lbk', { params: { startDate, endDate, lang: langParam } })
+      setRawData(res.data)
     } catch (error: any) {
       toast.error(error.response?.data?.message || 'Gagal memuat laporan')
     } finally {
       setLoading(false)
     }
-  }, [startDate, endDate])
+  }, [startDate, endDate, icdLang])
+
+  const handleToggleLang = (nextLang: 'en' | 'id') => {
+    setIcdLang(nextLang)
+    const firstItem = rawData?.morbidity?.[0]
+    if (firstItem && !firstItem.icdNameEn && !firstItem.icdNameId) {
+      fetchReport(nextLang)
+    }
+  }
 
   useEffect(() => { fetchReport() }, [])
 
@@ -145,7 +171,7 @@ export default function LbkReportPage() {
           <p className="text-sm text-gray-500 mt-1">Laporan agregasi resmi kesakitan &amp; pelayanan klinik untuk Dinas Kesehatan</p>
         </div>
         <div className="flex flex-wrap gap-2">
-          <button onClick={fetchReport} disabled={loading} className="px-3.5 py-2 bg-white border border-gray-200 text-gray-600 font-semibold rounded-xl hover:bg-gray-50 transition-colors flex items-center gap-2 text-sm shadow-sm disabled:opacity-50">
+          <button onClick={() => fetchReport()} disabled={loading} className="px-3.5 py-2 bg-white border border-gray-200 text-gray-600 font-semibold rounded-xl hover:bg-gray-50 transition-colors flex items-center gap-2 text-sm shadow-sm disabled:opacity-50">
             <FiRefreshCw className={loading ? 'animate-spin' : ''} /> Refresh
           </button>
           <button
@@ -189,7 +215,36 @@ export default function LbkReportPage() {
             <input type="date" className="w-full p-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition-all text-sm"
               value={endDate} onChange={e => setEndDate(e.target.value)} />
           </div>
-          <button onClick={fetchReport} disabled={loading} className="px-5 py-2 bg-primary text-white font-bold rounded-xl hover:bg-primary/90 transition-colors flex items-center gap-2 text-sm shadow-lg shadow-primary/20 disabled:opacity-50">
+          <div className="space-y-1.5">
+            <label className="text-xs font-semibold text-gray-500 uppercase block">
+              Bahasa ICD-10
+            </label>
+            <div className="inline-flex p-1 bg-slate-100 rounded-lg border border-slate-200">
+              <button
+                type="button"
+                onClick={() => handleToggleLang('en')}
+                className={`px-3 py-1.5 rounded-md text-xs font-bold transition-all ${
+                  icdLang === 'en'
+                    ? 'bg-primary text-white shadow-sm'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                EN
+              </button>
+              <button
+                type="button"
+                onClick={() => handleToggleLang('id')}
+                className={`px-3 py-1.5 rounded-md text-xs font-bold transition-all ${
+                  icdLang === 'id'
+                    ? 'bg-primary text-white shadow-sm'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                ID
+              </button>
+            </div>
+          </div>
+          <button onClick={() => fetchReport()} disabled={loading} className="px-5 py-2 bg-primary text-white font-bold rounded-xl hover:bg-primary/90 transition-colors flex items-center gap-2 text-sm shadow-lg shadow-primary/20 disabled:opacity-50">
             <FiSearch /> Tampilkan
           </button>
         </div>

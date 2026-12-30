@@ -1,5 +1,5 @@
 import { Router } from 'express'
-import { authMiddleware } from '../middleware/auth.middleware'
+import { authMiddleware, roleMiddleware } from '../middleware/auth.middleware'
 import {
   getUsers, createUser, updateUser, deleteUser, getUnlinkedDoctorUsers,
   getDepartments, createDepartment, updateDepartment, deleteDepartment,
@@ -15,7 +15,7 @@ import {
   getProductCategories, createProductCategory, updateProductCategory, deleteProductCategory,
   getInventoryProducts, createInventoryProduct, updateInventoryProduct, deleteInventoryProduct,
   getPatients, getPatientById, getNextMRNo, createPatient, updatePatient, deletePatient, importPatients, mergePreview, mergePatients,
-  getPatientHistory, getIcd10, importIcd10
+  getPatientHistory, getIcd10, createIcd10, updateIcd10, importIcd10
 } from '../controllers/master.controller'
 import { getCOAs, createCOA, updateCOA, deleteCOA, getCoaBalances } from '../controllers/coa.controller'
 import { getBanks, createBank, updateBank, deleteBank } from '../controllers/bank.controller'
@@ -170,9 +170,11 @@ masterRoutes.post('/patients', createPatient)
 masterRoutes.put('/patients/:id', updatePatient)
 masterRoutes.delete('/patients/:id', deletePatient)
 
-// ICD-10
+// ICD-10 (read open for authenticated clinical users; write/import SUPER_ADMIN only)
 masterRoutes.get('/icd10', getIcd10)
-masterRoutes.post('/icd10/import', uploadDocument.single('file'), importIcd10)
+masterRoutes.post('/icd10', roleMiddleware(['SUPER_ADMIN']), createIcd10)
+masterRoutes.put('/icd10/:id', roleMiddleware(['SUPER_ADMIN']), updateIcd10)
+masterRoutes.post('/icd10/import', roleMiddleware(['SUPER_ADMIN']), uploadDocument.single('file'), importIcd10)
 
 // Chart of Accounts (COA)
 masterRoutes.get('/coa', getCOAs)

@@ -181,6 +181,7 @@ export const MASTER_GROUPS = [
       { icon: FiGlobe, label: 'Manajemen Cabang', href: '/admin/master/clinics', role: 'SUPER_ADMIN' },
       { icon: FiGlobe, label: 'Manajemen Website', href: '/admin/website' },
       { icon: FiSettings, label: 'Pengaturan Umum', href: '/admin/settings' },
+      { icon: FiBookOpen, label: 'Master ICD-10', href: '/admin/master/icd10', role: 'SUPER_ADMIN' },
       { icon: FiTrendingUp, label: 'Go Live Setup (Reset)', href: '/admin/settings/go-live', role: 'SUPER_ADMIN' },
       { icon: FiShield, label: 'Hak Akses Modul', href: '/admin/settings/roles', role: 'SUPER_ADMIN' },
     ]

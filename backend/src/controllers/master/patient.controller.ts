@@ -773,6 +773,78 @@ export const getIcd10 = async (req: Request, res: Response) => {
   }
 }
 
+export const createIcd10 = async (req: Request, res: Response) => {
+  try {
+    const { code, nameEn, nameId, description, version, isActive } = req.body
+    const normalizedCode = String(code || '').trim().toUpperCase()
+    if (!normalizedCode) {
+      return res.status(400).json({ message: 'Kode ICD-10 wajib diisi' })
+    }
+    if (!String(nameEn || '').trim() && !String(nameId || '').trim()) {
+      return res.status(400).json({ message: 'Minimal salah satu nama (Inggris atau Indonesia) wajib diisi' })
+    }
+
+    const exists = await prisma.icd10.findUnique({ where: { code: normalizedCode } })
+    if (exists) {
+      return res.status(400).json({ message: `Kode ICD-10 "${normalizedCode}" sudah terdaftar` })
+    }
+
+    const created = await prisma.icd10.create({
+      data: {
+        code: normalizedCode,
+        nameEn: String(nameEn || nameId || '').trim(),
+        nameId: String(nameId || nameEn || '').trim(),
+        description: description ? String(description).trim() : null,
+        version: version ? String(version).trim() : 'ICD10_2010',
+        isActive: typeof isActive === 'boolean' ? isActive : true,
+      },
+    })
+
+    res.status(201).json({ message: 'Data ICD-10 berhasil ditambahkan', data: created })
+  } catch (e) {
+    res.status(500).json({ message: (e as Error).message })
+  }
+}
+
+export const updateIcd10 = async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params
+    const { code, nameEn, nameId, description, version, isActive } = req.body
+
+    const existing = await prisma.icd10.findUnique({ where: { id } })
+    if (!existing) {
+      return res.status(404).json({ message: 'Data ICD-10 tidak ditemukan' })
+    }
+
+    const normalizedCode = code !== undefined ? String(code).trim().toUpperCase() : existing.code
+    if (!normalizedCode) {
+      return res.status(400).json({ message: 'Kode ICD-10 tidak boleh kosong' })
+    }
+    if (normalizedCode !== existing.code) {
+      const dup = await prisma.icd10.findUnique({ where: { code: normalizedCode } })
+      if (dup) {
+        return res.status(400).json({ message: `Kode ICD-10 "${normalizedCode}" sudah digunakan` })
+      }
+    }
+
+    const updated = await prisma.icd10.update({
+      where: { id },
+      data: {
+        code: normalizedCode,
+        nameEn: nameEn !== undefined ? String(nameEn).trim() : existing.nameEn,
+        nameId: nameId !== undefined ? String(nameId).trim() : existing.nameId,
+        description: description !== undefined ? (String(description).trim() || null) : existing.description,
+        version: version !== undefined ? (String(version).trim() || existing.version) : existing.version,
+        isActive: typeof isActive === 'boolean' ? isActive : existing.isActive,
+      },
+    })
+
+    res.json({ message: 'Data ICD-10 berhasil diperbarui', data: updated })
+  } catch (e) {
+    res.status(500).json({ message: (e as Error).message })
+  }
+}
+
 export const importIcd10 = async (req: Request, res: Response) => {
   try {
     if (!req.file) {
