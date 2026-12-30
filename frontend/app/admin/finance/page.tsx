@@ -116,6 +116,12 @@ interface ReceiptPreviewData {
   paymentNo: string
   paymentDate: string
   paymentMethod: string
+  subtotal: number
+  discount: number
+  total: number
+  corporateCoverageAmount: number
+  amountPaid: number
+  status: string
   amount: number
   cashierName: string
   items: InvoiceItem[]
@@ -310,12 +316,42 @@ export default function FinanceDashboard() {
   const handleReprintFromInvoice = (inv: Invoice) => {
     const latestPayment = [...(inv.payments || [])].sort((a, b) => new Date(b.paymentDate).getTime() - new Date(a.paymentDate).getTime())[0]
     if (!latestPayment) return toast.error('Belum ada data pembayaran.')
+    const itemsList = inv.items || []
+    const itemsSubtotal = itemsList.reduce((sum, item) => sum + Number(item.subtotal || 0), 0)
+    const subtotalVal = Number(inv.subtotal || 0) > 0 ? Number(inv.subtotal) : itemsSubtotal
+    const discountVal = Number(inv.discount || 0)
+    const totalVal = Number(inv.total || 0) > 0 ? Number(inv.total) : Math.max(0, subtotalVal - discountVal)
+    const methodLabelMap: Record<string, string> = {
+      cash: 'Tunai (Cash)',
+      transfer: 'Transfer Bank',
+      qris: 'QRIS',
+      debit: 'Kartu Debit',
+      credit: 'Kartu Kredit',
+      insurance: 'Asuransi',
+      corporate: 'Corporate / Perusahaan',
+    }
+    const rawMethod = (latestPayment.paymentMethod || '').toLowerCase()
     setReceiptPreviewData({
-      clinicName: activeClinicProfile?.name || 'Klinik', clinicCode: activeClinicProfile?.code || '-',
-      clinicAddress: activeClinicProfile?.address || '-', clinicPhone: activeClinicProfile?.phone || '-', clinicEmail: activeClinicProfile?.email || '-',
-      invoiceNo: inv.invoiceNo, patientName: inv.patient.name, medicalRecordNo: inv.patient.medicalRecordNo,
-      paymentNo: latestPayment.paymentNo, paymentDate: latestPayment.paymentDate, paymentMethod: latestPayment.paymentMethod,
-      amount: Number(latestPayment.amount || 0), cashierName: user?.name || 'Admin Klinik', items: inv.items || []
+      clinicName: activeClinicProfile?.name || 'Klinik',
+      clinicCode: activeClinicProfile?.code || '-',
+      clinicAddress: activeClinicProfile?.address || '-',
+      clinicPhone: activeClinicProfile?.phone || '-',
+      clinicEmail: activeClinicProfile?.email || '-',
+      invoiceNo: inv.invoiceNo,
+      patientName: inv.patient.name,
+      medicalRecordNo: inv.patient.medicalRecordNo,
+      paymentNo: latestPayment.paymentNo,
+      paymentDate: latestPayment.paymentDate,
+      paymentMethod: methodLabelMap[rawMethod] || latestPayment.paymentMethod || '-',
+      subtotal: subtotalVal,
+      discount: discountVal,
+      total: totalVal,
+      corporateCoverageAmount: Number(inv.corporateCoverageAmount || 0),
+      amountPaid: Number(inv.amountPaid || latestPayment.amount || 0),
+      status: inv.status,
+      amount: Number(latestPayment.amount || 0),
+      cashierName: user?.name || 'Admin Klinik',
+      items: itemsList,
     })
     setShowReceiptPreviewModal(true)
   }
@@ -403,61 +439,174 @@ export default function FinanceDashboard() {
     const itemRowsHtml = `
       ${otherItems.map((item) => `
         <div class="item-row">
-          <div class="item-name">${item.description}</div>
-          <div class="item-meta">${item.quantity} x ${formatCurrency(item.price)}</div>
-          <div class="item-subtotal">${formatCurrency(item.subtotal)}</div>
+          <div class="item-top">
+            <span class="item-name">${item.description}</span>
+            <span class="item-subtotal">${formatCurrency(item.subtotal)}</span>
+          </div>
+          <div class="item-meta">${item.quantity} × ${formatCurrency(item.price)}</div>
         </div>
       `).join('')}
-      
+
       ${totalTindakanSubtotal > 0 ? `
-        <div class="item-row" style="border-top: 1px dashed #eee; padding-top: 4px; margin-top: 4px;">
-          <div class="item-name"><strong>TINDAKAN MEDIS</strong></div>
-          <div class="item-meta">Total Biaya Tindakan</div>
-          <div class="item-subtotal"><strong>${formatCurrency(totalTindakanSubtotal)}</strong></div>
+        <div class="item-row">
+          <div class="item-top">
+            <span class="item-name">Tindakan Medis</span>
+            <span class="item-subtotal">${formatCurrency(totalTindakanSubtotal)}</span>
+          </div>
+          <div class="item-meta">${tindakanItems.length} item tindakan</div>
         </div>
       ` : ''}
 
       ${totalMedicineSubtotal > 0 ? `
-        <div class="item-row" style="border-top: 1px dashed #eee; padding-top: 4px; margin-top: 4px;">
-          <div class="item-name"><strong>TOTAL OBAT-OBATAN</strong></div>
-          <div class="item-meta">Akumulasi Biaya Obat</div>
-          <div class="item-subtotal"><strong>${formatCurrency(totalMedicineSubtotal)}</strong></div>
+        <div class="item-row">
+          <div class="item-top">
+            <span class="item-name">Obat-obatan / Farmasi</span>
+            <span class="item-subtotal">${formatCurrency(totalMedicineSubtotal)}</span>
+          </div>
+          <div class="item-meta">${medicineItems.length} item obat</div>
         </div>
       ` : ''}
     `
+
+    const remainingVal = Math.max(0, receiptPreviewData.total - receiptPreviewData.corporateCoverageAmount - receiptPreviewData.amountPaid)
+    const statusText = receiptPreviewData.status === 'paid' ? 'LUNAS' : receiptPreviewData.status === 'partial' ? 'CICILAN / SEBAGIAN' : receiptPreviewData.status.toUpperCase()
 
     const receiptHtml = `
       <html>
         <head>
           <title>Kwitansi ${receiptPreviewData.invoiceNo}</title>
           <style>
-            @page { size: 80mm auto; margin: 3mm; }
-            body { font-family: sans-serif; margin: 0; padding: 2mm; width: 80mm; font-size: 10px; }
-            .center { text-align: center; }
-            .title { font-size: 13px; font-weight: 900; margin-bottom: 2px; }
-            .line { border-top: 1px dashed #333; margin: 5px 0; }
-            .row { display: flex; justify-content: space-between; margin: 2px 0; }
-            .bold { font-weight: 900; }
-            .item-row { padding: 3px 0; border-bottom: 1px dotted #ccc; }
+            @page { size: 80mm auto; margin: 2mm; }
+            * { box-sizing: border-box; }
+            body {
+              font-family: 'Segoe UI', -apple-system, BlinkMacSystemFont, Arial, sans-serif;
+              margin: 0;
+              padding: 4mm 3mm;
+              width: 76mm;
+              color: #0f172a;
+              font-size: 10px;
+              line-height: 1.4;
+            }
+            .header { text-align: center; padding-bottom: 6px; border-bottom: 1.5px solid #0f172a; }
+            .clinic-name { font-size: 13px; font-weight: 800; letter-spacing: 0.3px; text-transform: uppercase; margin: 0; }
+            .clinic-sub { font-size: 8.5px; color: #475569; margin: 2px 0 0; }
+            .doc-title {
+              text-align: center;
+              font-size: 10px;
+              font-weight: 800;
+              letter-spacing: 1.2px;
+              text-transform: uppercase;
+              padding: 5px 0;
+              margin: 6px 0;
+              background: #f1f5f9;
+              border-radius: 3px;
+            }
+            .meta { margin: 6px 0; }
+            .meta-row { display: flex; justify-content: space-between; gap: 8px; padding: 1.5px 0; font-size: 9.5px; }
+            .meta-label { color: #64748b; }
+            .meta-val { font-weight: 700; text-align: right; color: #0f172a; }
+            .divider { border-top: 1px dashed #94a3b8; margin: 7px 0; }
+            .divider-solid { border-top: 1px solid #0f172a; margin: 7px 0; }
+            .section-label { font-size: 8.5px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.8px; color: #475569; margin-bottom: 4px; }
+            .item-row { padding: 3.5px 0; border-bottom: 1px dotted #e2e8f0; }
+            .item-row:last-child { border-bottom: none; }
+            .item-top { display: flex; justify-content: space-between; gap: 8px; align-items: flex-start; }
+            .item-name { font-weight: 600; font-size: 9.5px; color: #0f172a; flex: 1; }
+            .item-subtotal { font-weight: 700; font-size: 9.5px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+            .item-meta { font-size: 8.5px; color: #64748b; margin-top: 1px; }
+            .sum-row { display: flex; justify-content: space-between; padding: 2px 0; font-size: 9.5px; font-variant-numeric: tabular-nums; }
+            .sum-discount { color: #dc2626; font-weight: 700; }
+            .sum-total { font-size: 12px; font-weight: 900; padding: 4px 0; border-top: 1.5px solid #0f172a; border-bottom: 1.5px solid #0f172a; margin: 5px 0; }
+            .status-wrap { text-align: center; margin: 14px 0 8px; }
+            .stamp {
+              display: inline-block;
+              padding: 5px 16px;
+              font-size: 15px;
+              font-weight: 900;
+              letter-spacing: 3px;
+              text-transform: uppercase;
+              color: rgba(5, 150, 105, 0.85);
+              border: 3px double rgba(5, 150, 105, 0.85);
+              border-radius: 6px;
+              transform: rotate(-11deg);
+              box-shadow: inset 0 0 0 1px rgba(5, 150, 105, 0.28);
+              opacity: 0.9;
+              position: relative;
+              -webkit-print-color-adjust: exact;
+              print-color-adjust: exact;
+            }
+            .stamp::before {
+              content: '';
+              position: absolute;
+              inset: -2px;
+              border: 1.5px dashed rgba(255, 255, 255, 0.55);
+              border-radius: 4px;
+              pointer-events: none;
+              transform: rotate(1.5deg);
+            }
+            .stamp.partial {
+              color: rgba(217, 119, 6, 0.88);
+              border-color: rgba(217, 119, 6, 0.88);
+              box-shadow: inset 0 0 0 1px rgba(217, 119, 6, 0.28);
+              font-size: 12px;
+              letter-spacing: 2px;
+            }
+            .stamp-sub {
+              display: block;
+              font-size: 6.5px;
+              font-weight: 700;
+              letter-spacing: 1.5px;
+              margin-top: 1px;
+              border-top: 1px solid currentColor;
+              padding-top: 1px;
+            }
+            .footer { text-align: center; font-size: 8.5px; color: #64748b; margin-top: 10px; padding-top: 6px; border-top: 1px dashed #cbd5e1; }
+            .footer strong { color: #0f172a; display: block; margin-bottom: 2px; font-size: 9px; }
           </style>
         </head>
         <body>
-          <div class="center">
-            <div class="title">${receiptPreviewData.clinicName}</div>
-            <div>${receiptPreviewData.clinicAddress}</div>
-            <div class="line"></div>
-            <div class="bold">KWITANSI PEMBAYARAN</div>
+          <div class="header">
+            <div class="clinic-name">${receiptPreviewData.clinicName}</div>
+            ${receiptPreviewData.clinicAddress && receiptPreviewData.clinicAddress !== '-' ? `<div class="clinic-sub">${receiptPreviewData.clinicAddress}</div>` : ''}
+            ${receiptPreviewData.clinicPhone && receiptPreviewData.clinicPhone !== '-' ? `<div class="clinic-sub">Telp: ${receiptPreviewData.clinicPhone}</div>` : ''}
           </div>
-          <div class="line"></div>
-          <div class="row"><span>Invoice</span><span>${receiptPreviewData.invoiceNo}</span></div>
-          <div class="row"><span>Tanggal</span><span>${new Date(receiptPreviewData.paymentDate).toLocaleString('id-ID')}</span></div>
-          <div class="row"><span>Pasien</span><span>${receiptPreviewData.patientName}</span></div>
-          <div class="line"></div>
+
+          <div class="doc-title">Kwitansi Pembayaran</div>
+
+          <div class="meta">
+            <div class="meta-row"><span class="meta-label">No. Invoice</span><span class="meta-val">${receiptPreviewData.invoiceNo}</span></div>
+            <div class="meta-row"><span class="meta-label">No. Kwitansi</span><span class="meta-val">${receiptPreviewData.paymentNo}</span></div>
+            <div class="meta-row"><span class="meta-label">Tanggal</span><span class="meta-val">${new Date(receiptPreviewData.paymentDate).toLocaleString('id-ID', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })}</span></div>
+            <div class="meta-row"><span class="meta-label">Pasien</span><span class="meta-val">${receiptPreviewData.patientName}</span></div>
+            <div class="meta-row"><span class="meta-label">No. RM</span><span class="meta-val">${receiptPreviewData.medicalRecordNo}</span></div>
+            <div class="meta-row"><span class="meta-label">Metode</span><span class="meta-val">${receiptPreviewData.paymentMethod}</span></div>
+            <div class="meta-row"><span class="meta-label">Kasir</span><span class="meta-val">${receiptPreviewData.cashierName}</span></div>
+          </div>
+
+          <div class="divider"></div>
+          <div class="section-label">Rincian Layanan</div>
           ${itemRowsHtml}
-          <div class="line"></div>
-          <div class="row bold" style="font-size: 12px;"><span>TOTAL</span><span>${formatCurrency(receiptPreviewData.amount)}</span></div>
-          <div class="line"></div>
-          <div class="center" style="margin-top: 10px;">Terima Kasih</div>
+          <div class="divider"></div>
+
+          <div class="sum-row"><span>Subtotal</span><span>${formatCurrency(receiptPreviewData.subtotal)}</span></div>
+          ${receiptPreviewData.discount > 0 ? `<div class="sum-row sum-discount"><span>Diskon</span><span>- ${formatCurrency(receiptPreviewData.discount)}</span></div>` : ''}
+          <div class="sum-row sum-total"><span>TOTAL TAGIHAN</span><span>${formatCurrency(receiptPreviewData.total)}</span></div>
+          ${receiptPreviewData.corporateCoverageAmount > 0 ? `<div class="sum-row"><span>Tanggungan Perusahaan</span><span>${formatCurrency(receiptPreviewData.corporateCoverageAmount)}</span></div>` : ''}
+          <div class="sum-row" style="font-weight: 700;"><span>Dibayar (${receiptPreviewData.paymentMethod})</span><span>${formatCurrency(receiptPreviewData.amount)}</span></div>
+          ${remainingVal > 0 ? `<div class="sum-row sum-discount"><span>Sisa Tagihan</span><span>${formatCurrency(remainingVal)}</span></div>` : ''}
+
+          <div class="status-wrap">
+            <span class="stamp ${receiptPreviewData.status === 'paid' ? '' : 'partial'}">
+              ${statusText}
+              <span class="stamp-sub">${new Date(receiptPreviewData.paymentDate).toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' })}</span>
+            </span>
+          </div>
+
+          <div class="footer">
+            <strong>Terima Kasih atas Kepercayaan Anda</strong>
+            Simpan kwitansi ini sebagai bukti pembayaran yang sah.<br/>
+            Semoga lekas sembuh.
+          </div>
         </body>
       </html>
     `
@@ -465,392 +614,578 @@ export default function FinanceDashboard() {
   }
 
   return (
-    <div className="p-3 md:p-6 lg:p-8 max-w-[1400px] mx-auto min-h-screen pb-40">
-      
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-6 mb-8 pt-2">
-        <div className="flex items-center gap-4">
-           <div className="p-3 bg-primary/10 rounded-[2rem] shadow-sm">
-              <FiDollarSign className="w-6 h-6 md:w-8 md:h-8 text-primary" />
-           </div>
-           <div>
-              <div className="flex items-center gap-4">
-                <h1 className="text-xl md:text-3xl font-black text-gray-900 tracking-tight uppercase leading-none">Finance Center</h1>
-                <button 
-                  onClick={() => fetchData()}
-                  disabled={loading}
-                  className="p-2.5 bg-white border border-gray-100 rounded-2xl text-gray-400 hover:text-primary hover:border-primary/30 hover:shadow-lg hover:shadow-primary/10 transition-all active:scale-90 group"
-                  title="Refresh Data Keuangan"
-                >
-                  <FiRefreshCw className={`w-4 h-4 md:w-5 md:h-5 ${loading ? 'animate-spin text-primary' : 'group-hover:rotate-180 transition-transform duration-500'}`} />
-                </button>
-              </div>
-              <p className="text-[10px] md:text-xs font-bold text-gray-400 uppercase tracking-widest mt-1">Billing & Invoicing Revenue</p>
-           </div>
-        </div>
-      </div>
+    <div className="w-full px-3 sm:px-5 lg:px-6 py-5 space-y-5 min-h-screen pb-32">
 
-      {/* Warning Banner for Unposted Invoices */}
-      {summary.unpostedPaidCount > 0 && (
-        <motion.div
-          initial={{ opacity: 0, y: -20 }}
-          animate={{ opacity: 1, y: 0 }}
-          className="mb-10 p-6 md:p-8 bg-rose-600 rounded-[3rem] shadow-2xl shadow-rose-200 border-4 border-white overflow-hidden relative group"
-        >
-          <div className="absolute inset-0 bg-gradient-to-r from-rose-500 to-rose-700 opacity-60 group-hover:scale-110 transition-transform duration-700" />
-          <div className="absolute inset-0 bg-white/10 animate-pulse duration-[800ms]" />
-
-          <div className="relative flex flex-col lg:flex-row items-center justify-between gap-6">
-            <div className="flex items-center gap-6">
-              <div className="w-16 h-16 md:w-20 md:h-20 bg-white rounded-3xl flex items-center justify-center text-rose-600 shadow-xl shadow-rose-900/30 shrink-0 animate-bounce duration-[3000ms]">
-                 <FiAlertTriangle className="w-8 h-8 md:w-10 md:h-10" />
-              </div>
-              <div>
-                 <h4 className="text-xl md:text-2xl font-black text-white uppercase tracking-tighter leading-none mb-2">Peringatan Akuntansi!</h4>
-                 <p className="text-[10px] md:text-xs font-bold text-rose-100 uppercase tracking-[0.2em] leading-relaxed max-w-xl">
-                   Terdapat <span className="text-white px-2.5 py-1 bg-rose-900/40 rounded-xl border border-rose-400/40 mx-1.5 shadow-inner">{summary.unpostedPaidCount} Invoice</span> yang sudah terbayar namun belum diposting ke Buku Besar (GL). Segera lakukan posting untuk sinkronisasi laporan keuangan.
-                 </p>
-              </div>
+      {/* ── EXECUTIVE HEADER (Full-Width Hospital Billing Center) ── */}
+      <header className="bg-white rounded-2xl border border-slate-200/80 shadow-sm p-5 md:p-6">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="flex items-start sm:items-center gap-4">
+            <div className="w-12 h-12 bg-indigo-600 rounded-2xl flex items-center justify-center text-white shadow-sm shadow-indigo-200 flex-shrink-0">
+              <FiDollarSign className="w-6 h-6" />
             </div>
-
-            <div className="flex items-center gap-4 shrink-0">
-               <button
-                  onClick={() => { setStatusFilter('paid'); setSearch(''); }}
-                  className="px-8 py-5 bg-gray-950 text-white rounded-[2rem] text-[10px] font-black uppercase tracking-widest shadow-2xl shadow-rose-900/40 hover:bg-black hover:scale-105 active:scale-95 transition-all flex items-center gap-2"
-               >
-                  <FiFilter className="w-4 h-4" />
-                  <span>Filter Invoice</span>
-               </button>
+            <div>
+              <div className="flex flex-wrap items-center gap-2 mb-0.5">
+                <h1 className="text-xl md:text-2xl font-black text-slate-900 tracking-tight">
+                  Billing &amp; Kasir
+                </h1>
+                {activeClinicProfile?.name && (
+                  <span className="px-2.5 py-0.5 bg-slate-100 text-slate-700 rounded-full text-[11px] font-bold">
+                    {activeClinicProfile.name}
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-slate-500">
+                Pusat penagihan pasien, penerimaan pembayaran, cetak kwitansi, dan sinkronisasi jurnal Buku Besar (GL).
+              </p>
             </div>
           </div>
 
-          {/* Invoice Reference List */}
-          <div className="relative mt-6 bg-white/10 backdrop-blur-sm rounded-2xl p-5 border border-white/20">
-            <p className="text-[10px] font-black text-rose-100 uppercase tracking-widest mb-3">Daftar Invoice Belum Diposting:</p>
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-              {summary.unpostedInvoices.map((inv) => (
-                <div key={inv.id} className="flex items-center justify-between bg-white/10 rounded-xl px-4 py-3 border border-white/10 hover:bg-white/20 transition-colors group/copy">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
-                      <span className="text-white font-black text-xs uppercase tracking-wider truncate">{inv.invoiceNo}</span>
-                    </div>
-                    <p className="text-[9px] text-rose-200 font-bold truncate mt-0.5">{inv.patientName}</p>
-                  </div>
-                  <button
-                    onClick={() => { navigator.clipboard.writeText(inv.invoiceNo); toast.success('Tersalin: ' + inv.invoiceNo) }}
-                    className="ml-3 p-2 bg-white/20 hover:bg-white/30 rounded-lg text-white transition-all shrink-0 opacity-60 group-hover/copy:opacity-100"
-                    title="Salin No. Invoice"
-                  >
-                    <FiFileText className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              ))}
-            </div>
-            <button
-              onClick={() => { navigator.clipboard.writeText(summary.unpostedInvoices.map(i => i.invoiceNo).join(', ')); toast.success('Semua no invoice tersalin!') }}
-              className="mt-3 px-4 py-2 bg-white/10 hover:bg-white/20 rounded-xl text-[9px] font-black text-white uppercase tracking-widest transition-all border border-white/20"
+          <div className="flex flex-wrap items-center gap-2.5">
+            <a
+              href="/admin/finance/reports/executive-summary"
+              className="inline-flex items-center gap-2 px-3.5 py-2.5 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold transition-all shadow-sm"
             >
-              Salin Semua Referensi
+              <FiActivity className="w-3.5 h-3.5" />
+              <span>Executive Summary</span>
+            </a>
+            <button
+              onClick={() => fetchData()}
+              disabled={loading}
+              className="inline-flex items-center gap-2 px-3.5 py-2.5 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl text-slate-700 text-xs font-bold transition-all shadow-sm disabled:opacity-60"
+              title="Refresh Data Keuangan"
+            >
+              <FiRefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin text-indigo-600' : ''}`} />
+              <span>Refresh</span>
             </button>
+          </div>
+        </div>
+      </header>
+
+      {/* ── WARNING BANNER: INVOICE BELUM DIPOSTING KE GL ── */}
+      {summary.unpostedPaidCount > 0 && (
+        <motion.div
+          initial={{ opacity: 0, y: -10 }}
+          animate={{ opacity: 1, y: 0 }}
+          className="bg-rose-50 border border-rose-200 rounded-2xl p-5 space-y-4 shadow-sm"
+        >
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div className="flex items-start gap-3.5">
+              <div className="w-10 h-10 bg-rose-100 border border-rose-200 rounded-xl flex items-center justify-center text-rose-600 flex-shrink-0">
+                <FiAlertTriangle className="w-5 h-5" />
+              </div>
+              <div>
+                <h4 className="text-sm font-black text-rose-900">
+                  Peringatan Akuntansi: {summary.unpostedPaidCount} Invoice Belum Diposting ke Buku Besar (GL)
+                </h4>
+                <p className="text-xs text-rose-800 mt-1 leading-relaxed">
+                  Invoice berikut sudah berstatus terbayar namun belum tersinkronisasi dengan Jurnal Akuntansi. Segera lakukan posting agar laporan keuangan tetap akurat.
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 flex-shrink-0">
+              <button
+                onClick={() => { navigator.clipboard.writeText(summary.unpostedInvoices.map(i => i.invoiceNo).join(', ')); toast.success('Semua no invoice tersalin!') }}
+                className="px-3.5 py-2 bg-white hover:bg-rose-100 border border-rose-200 text-rose-800 rounded-xl text-xs font-bold transition-all"
+              >
+                Salin Semua Ref
+              </button>
+              <button
+                onClick={() => { setStatusFilter('paid'); setSearch(''); }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold transition-all shadow-sm"
+              >
+                <FiFilter className="w-3.5 h-3.5" />
+                <span>Filter Invoice Lunas</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2.5">
+            {summary.unpostedInvoices.map((inv) => (
+              <div
+                key={inv.id}
+                className="flex items-center justify-between bg-white rounded-xl px-3.5 py-2.5 border border-rose-200/80"
+              >
+                <div className="min-w-0">
+                  <p className="text-xs font-black text-slate-900 font-mono truncate">{inv.invoiceNo}</p>
+                  <p className="text-[11px] text-slate-500 truncate">{inv.patientName}</p>
+                </div>
+                <button
+                  onClick={() => { navigator.clipboard.writeText(inv.invoiceNo); toast.success('Tersalin: ' + inv.invoiceNo) }}
+                  className="ml-2 p-1.5 bg-slate-50 hover:bg-rose-50 border border-slate-200 rounded-lg text-slate-500 hover:text-rose-600 transition-colors flex-shrink-0"
+                  title="Salin No. Invoice"
+                >
+                  <FiFileText className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ))}
           </div>
         </motion.div>
       )}
 
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 md:gap-4 mb-8">
-          <div className="bg-white p-4 md:p-5 rounded-[2rem] border border-gray-100 shadow-sm flex flex-col md:flex-row md:items-center gap-3">
-            <div className="w-10 h-10 bg-emerald-50 rounded-xl flex items-center justify-center text-emerald-600 shrink-0">
-                <FiZap className="w-5 h-5" />
-            </div>
-            <div className="min-w-0">
-                <p className="text-[8px] md:text-[9px] font-black text-gray-400 uppercase tracking-widest mb-0.5">TODAY REVENUE</p>
-                <h3 className="text-sm md:text-lg font-black text-gray-900 tracking-tighter truncate">{formatCurrency(summary.todayRevenue)}</h3>
-            </div>
+      {/* ── KPI SUMMARY GRID (4 Balanced Cards) ── */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm flex items-center gap-4">
+          <div className="w-11 h-11 bg-emerald-50 border border-emerald-100 rounded-xl flex items-center justify-center text-emerald-600 shrink-0">
+            <FiZap className="w-5 h-5" />
           </div>
-          <div className="bg-white p-4 md:p-5 rounded-[2rem] border border-gray-100 shadow-sm flex flex-col md:flex-row md:items-center gap-3">
-            <div className="w-10 h-10 bg-rose-50 rounded-xl flex items-center justify-center text-rose-600 shrink-0">
-                <FiClock className="w-5 h-5" />
-            </div>
-            <div className="min-w-0">
-                <p className="text-[8px] md:text-[9px] font-black text-gray-400 uppercase tracking-widest mb-0.5">UNPAID DEBT</p>
-                <h3 className="text-sm md:text-lg font-black text-rose-600 tracking-tighter truncate">{formatCurrency(summary.pendingRevenue)}</h3>
-            </div>
+          <div className="min-w-0">
+            <p className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Pendapatan Hari Ini</p>
+            <h3 className="text-xl font-black text-slate-900 tracking-tight tabular-nums truncate mt-0.5">
+              {formatCurrency(summary.todayRevenue)}
+            </h3>
           </div>
-      </div>
-
-      <div className="bg-white p-4 rounded-[2.5rem] border border-gray-100 shadow-sm mb-8 space-y-4">
-          <div className="flex flex-col md:flex-row gap-3">
-              <div className="flex items-center gap-3 bg-gray-50 px-5 py-3.5 rounded-2xl flex-1 min-w-0">
-                  <FiSearch className="text-gray-400 shrink-0" />
-                  <input 
-                     type="text" 
-                     value={search} 
-                     onChange={(e) => setSearch(e.target.value)} 
-                     placeholder="CARI NO INVOICE / NAMA PASIEN..." 
-                     className="bg-transparent border-none focus:outline-none text-[10px] font-black text-gray-700 w-full uppercase tracking-widest outline-none" 
-                  />
-              </div>
-              <div className="flex items-center gap-1 overflow-x-auto no-scrollbar py-1">
-                 {['all', 'paid', 'unpaid', 'partial'].map((s) => (
-                    <button 
-                       key={s} 
-                       onClick={() => setStatusFilter(s)} 
-                       className={`px-5 py-3.5 rounded-2xl text-[9px] font-black uppercase tracking-widest transition-all ${
-                          statusFilter === s 
-                          ? 'bg-primary text-white shadow-lg shadow-primary/20 scale-105' 
-                          : 'text-gray-400 hover:text-gray-600 hover:bg-gray-50'
-                       }`}
-                    >
-                       {s}
-                    </button>
-                 ))}
-              </div>
-          </div>
-
-          <div className="border-t border-dashed border-gray-100 pt-3 flex flex-col md:flex-row md:items-center justify-between gap-4">
-             <div className="flex flex-wrap items-center gap-3">
-                <div className="flex items-center gap-2 bg-gray-50 px-4 py-2 rounded-xl border border-gray-100">
-                   <FiCalendar className="text-gray-400 w-3.5 h-3.5 shrink-0" />
-                   <span className="text-[9px] font-black text-gray-400 uppercase tracking-widest">Dari</span>
-                   <input 
-                      type="date" 
-                      value={startDate} 
-                      onChange={(e) => setStartDate(e.target.value)} 
-                      className="bg-transparent border-none outline-none text-[10px] font-black text-gray-700 uppercase"
-                   />
-                </div>
-
-                <div className="flex items-center gap-2 bg-gray-50 px-4 py-2 rounded-xl border border-gray-100">
-                   <FiCalendar className="text-gray-400 w-3.5 h-3.5 shrink-0" />
-                   <span className="text-[9px] font-black text-gray-400 uppercase tracking-widest">Sampai</span>
-                   <input 
-                      type="date" 
-                      value={endDate} 
-                      onChange={(e) => setEndDate(e.target.value)} 
-                      className="bg-transparent border-none outline-none text-[10px] font-black text-gray-700 uppercase"
-                   />
-                </div>
-
-                {(startDate || endDate) && (
-                   <button 
-                      onClick={() => { setStartDate(''); setEndDate(''); }}
-                      className="px-4 py-2.5 bg-rose-50 hover:bg-rose-100 text-rose-600 text-[9px] font-black uppercase tracking-widest rounded-xl transition-all flex items-center gap-1.5 border border-rose-100"
-                   >
-                      <FiX className="w-3.5 h-3.5" />
-                      <span>Hapus Filter Tanggal</span>
-                   </button>
-                )}
-             </div>
-
-             <div className="text-[9px] font-black text-gray-400 uppercase tracking-widest">
-                Ditemukan {totalItems} Transaksi
-             </div>
-          </div>
-      </div>
-
-      <div className="space-y-4">
-        <div className="hidden lg:grid grid-cols-12 gap-4 px-10 py-5 bg-gray-50 rounded-[2rem] text-[9px] font-black text-gray-400 uppercase tracking-widest border border-gray-100 mb-2">
-           <div className="col-span-3">Pasien & Rekam Medis</div>
-           <div className="col-span-2">Referensi Invoice</div>
-           <div className="col-span-2 text-right">Total Tagihan</div>
-           <div className="col-span-2 text-center">Status Bayar</div>
-           <div className="col-span-1 text-center">Jurnal GL</div>
-           <div className="col-span-2 text-right">Tindakan</div>
         </div>
 
-        <AnimatePresence mode="popLayout">
-            {loading ? (
-              <div className="py-32 text-center flex flex-col items-center">
-                 <FiRefreshCw className="w-10 h-10 text-primary animate-spin mb-4 opacity-30" />
-                <p className="text-[10px] font-black text-gray-400 uppercase tracking-widest">Checking Finances...</p>
-             </div>
-           ) : invoices.length === 0 ? (
-             <div className="bg-gray-50/50 rounded-[3rem] p-24 text-center border-4 border-dashed border-white flex flex-col items-center">
-                <FiDollarSign className="w-12 h-12 text-gray-200 mb-4" />
-                <p className="text-xs font-black text-gray-400 uppercase tracking-widest">Belum ada transaksi ditemukan</p>
-             </div>
-           ) : (
-             <div className="grid grid-cols-1 gap-4">
-                {invoices.map((inv, idx) => (
-                   <motion.div key={inv.id} initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: idx * 0.02 }} className="bg-white border border-gray-100 rounded-[2.2rem] md:rounded-[3rem] overflow-visible group shadow-sm hover:shadow-2xl hover:border-primary/20 transition-all cursor-pointer">
-                      
-                      <div className="hidden lg:grid grid-cols-12 gap-4 items-center px-10 py-7">
-                         <div className="col-span-3 flex items-center gap-5">
-                            <div className="w-12 h-12 bg-gray-50 group-hover:bg-primary/5 rounded-2xl flex items-center justify-center text-gray-400 group-hover:text-primary transition-all"><FiUser className="w-6 h-6" /></div>
-                            <div className="min-w-0">
-                               <p className="text-base font-black text-gray-900 group-hover:text-primary transition-colors truncate uppercase">{inv.patient.name}</p>
-                               <p className="text-[10px] font-bold text-gray-400 tracking-widest font-mono uppercase">{inv.patient.medicalRecordNo}</p>
+        <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm flex items-center gap-4">
+          <div className="w-11 h-11 bg-rose-50 border border-rose-100 rounded-xl flex items-center justify-center text-rose-600 shrink-0">
+            <FiClock className="w-5 h-5" />
+          </div>
+          <div className="min-w-0">
+            <p className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Tagihan Belum Lunas</p>
+            <h3 className="text-xl font-black text-rose-600 tracking-tight tabular-nums truncate mt-0.5">
+              {formatCurrency(summary.pendingRevenue)}
+            </h3>
+          </div>
+        </div>
+
+        <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm flex items-center gap-4">
+          <div className={`w-11 h-11 rounded-xl border flex items-center justify-center shrink-0 ${
+            summary.unpostedPaidCount > 0
+              ? 'bg-amber-50 border-amber-200 text-amber-600'
+              : 'bg-emerald-50 border-emerald-100 text-emerald-600'
+          }`}>
+            {summary.unpostedPaidCount > 0 ? <FiAlertTriangle className="w-5 h-5" /> : <FiCheckCircle className="w-5 h-5" />}
+          </div>
+          <div className="min-w-0">
+            <p className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Belum Posting GL</p>
+            <h3 className={`text-xl font-black tracking-tight tabular-nums mt-0.5 ${
+              summary.unpostedPaidCount > 0 ? 'text-amber-700' : 'text-emerald-700'
+            }`}>
+              {summary.unpostedPaidCount} Invoice
+            </h3>
+          </div>
+        </div>
+
+        <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm flex items-center gap-4">
+          <div className="w-11 h-11 bg-indigo-50 border border-indigo-100 rounded-xl flex items-center justify-center text-indigo-600 shrink-0">
+            <FiFileText className="w-5 h-5" />
+          </div>
+          <div className="min-w-0">
+            <p className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Total Transaksi</p>
+            <h3 className="text-xl font-black text-slate-900 tracking-tight tabular-nums mt-0.5">
+              {totalItems.toLocaleString('id-ID')}
+            </h3>
+          </div>
+        </div>
+      </div>
+
+      {/* ── FILTER & SEARCH BAR ── */}
+      <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-sm space-y-3">
+        <div className="flex flex-col lg:flex-row gap-3">
+          <div className="flex items-center gap-2.5 bg-slate-50 border border-slate-200/80 px-4 py-2.5 rounded-xl flex-1 min-w-0 focus-within:ring-2 focus-within:ring-indigo-100 focus-within:border-indigo-400 transition-all">
+            <FiSearch className="text-slate-400 w-4 h-4 shrink-0" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Cari nomor invoice atau nama pasien..."
+              className="bg-transparent border-none focus:outline-none text-xs font-semibold text-slate-800 w-full placeholder:text-slate-400"
+            />
+            {search && (
+              <button onClick={() => setSearch('')} className="text-slate-400 hover:text-slate-700">
+                <FiX className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+
+          <div className="inline-flex p-1 bg-slate-100 rounded-xl border border-slate-200/70 overflow-x-auto self-start lg:self-auto">
+            {[
+              { key: 'all', label: 'Semua' },
+              { key: 'paid', label: 'Lunas' },
+              { key: 'unpaid', label: 'Belum Bayar' },
+              { key: 'partial', label: 'Cicilan' },
+            ].map((s) => (
+              <button
+                key={s.key}
+                onClick={() => setStatusFilter(s.key)}
+                className={`px-4 py-2 rounded-lg text-xs font-bold transition-all whitespace-nowrap ${
+                  statusFilter === s.key
+                    ? 'bg-white text-indigo-700 shadow-sm'
+                    : 'text-slate-500 hover:text-slate-800'
+                }`}
+              >
+                {s.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="border-t border-slate-100 pt-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <label className="flex items-center gap-2 bg-slate-50 px-3 py-2 rounded-xl border border-slate-200/80 text-xs">
+              <FiCalendar className="text-slate-400 w-3.5 h-3.5 shrink-0" />
+              <span className="font-bold text-slate-500">Dari</span>
+              <input
+                type="date"
+                value={startDate}
+                onChange={(e) => setStartDate(e.target.value)}
+                className="bg-transparent border-none outline-none text-xs font-bold text-slate-800 cursor-pointer"
+              />
+            </label>
+
+            <label className="flex items-center gap-2 bg-slate-50 px-3 py-2 rounded-xl border border-slate-200/80 text-xs">
+              <FiCalendar className="text-slate-400 w-3.5 h-3.5 shrink-0" />
+              <span className="font-bold text-slate-500">Sampai</span>
+              <input
+                type="date"
+                value={endDate}
+                onChange={(e) => setEndDate(e.target.value)}
+                className="bg-transparent border-none outline-none text-xs font-bold text-slate-800 cursor-pointer"
+              />
+            </label>
+
+            {(startDate || endDate) && (
+              <button
+                onClick={() => { setStartDate(''); setEndDate(''); }}
+                className="inline-flex items-center gap-1.5 px-3 py-2 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold rounded-xl border border-rose-200 transition-colors"
+              >
+                <FiX className="w-3.5 h-3.5" />
+                Reset Tanggal
+              </button>
+            )}
+          </div>
+
+          <p className="text-xs font-semibold text-slate-500">
+            Menampilkan <span className="font-black text-slate-800 tabular-nums">{invoices.length}</span> dari{' '}
+            <span className="font-black text-slate-800 tabular-nums">{totalItems.toLocaleString('id-ID')}</span> transaksi
+          </p>
+        </div>
+      </div>
+
+      {/* ── FULL-WIDTH BILLING TABLE (Desktop) + CARDS (Mobile) ── */}
+      <div className="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden">
+        {loading ? (
+          <div className="py-24 text-center flex flex-col items-center gap-3">
+            <div className="w-9 h-9 border-[3px] border-indigo-100 border-t-indigo-600 rounded-full animate-spin" />
+            <p className="text-xs font-bold text-slate-500 uppercase tracking-widest">Memuat data billing...</p>
+          </div>
+        ) : invoices.length === 0 ? (
+          <div className="py-20 text-center flex flex-col items-center gap-3">
+            <div className="w-14 h-14 bg-slate-50 border border-slate-100 rounded-2xl flex items-center justify-center text-slate-300">
+              <FiDollarSign className="w-7 h-7" />
+            </div>
+            <p className="text-sm font-bold text-slate-500">Belum ada transaksi sesuai filter</p>
+          </div>
+        ) : (
+          <>
+            {/* Desktop Table */}
+            <div className="hidden lg:block overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="bg-slate-50/90 border-b border-slate-200/80 text-[11px] font-bold text-slate-500 uppercase tracking-wider">
+                    <th className="px-6 py-3.5">Pasien &amp; No. RM</th>
+                    <th className="px-4 py-3.5">No. Invoice &amp; Tanggal</th>
+                    <th className="px-4 py-3.5 text-right">Total Tagihan</th>
+                    <th className="px-4 py-3.5 text-center">Status Bayar</th>
+                    <th className="px-4 py-3.5 text-center">Jurnal GL</th>
+                    <th className="px-6 py-3.5 text-right">Tindakan</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-sm">
+                  {invoices.map((inv) => {
+                    const queueStatus = inv.registration?.queueNumbers?.[0]?.status || ''
+                    const isQueueActive = ['waiting', 'ongoing', 'triage', 'ready', 'called'].includes(queueStatus)
+                    const remaining = inv.total - (inv.amountPaid || 0) - (inv.corporateCoverageAmount || 0)
+
+                    return (
+                      <tr key={inv.id} className="hover:bg-slate-50/80 transition-colors">
+                        <td className="px-6 py-4">
+                          <div className="flex items-center gap-3 min-w-0">
+                            <div className="w-9 h-9 bg-indigo-50 border border-indigo-100 rounded-xl flex items-center justify-center text-indigo-600 font-black text-xs shrink-0">
+                              {inv.patient.name?.[0] || 'P'}
                             </div>
-                         </div>
-                         <div className="col-span-2">
-                             <p className="text-xs font-black text-gray-700 uppercase leading-none">{inv.invoiceNo}</p>
-                             <p className="text-[10px] font-bold text-gray-400 mt-1">{new Date(inv.invoiceDate).toLocaleDateString('id-ID', {day: 'numeric', month: 'short'})}</p>
-                         </div>
-                         <div className="col-span-2 text-right">
-                             <div className="flex flex-col">
-                                <span className="text-base font-black text-gray-900 leading-none">{formatCurrency(inv.total)}</span>
-                                {inv.discount > 0 && (
-                                   <div className="flex flex-col mt-1">
-                                      <span className="text-[9px] font-bold text-gray-400 line-through decoration-rose-400/50 uppercase tracking-widest">{formatCurrency(inv.subtotal)}</span>
-                                      <span className="text-[8px] font-black text-rose-500 bg-rose-50 px-1.5 py-0.5 rounded-md inline-block w-fit ml-auto mt-0.5">-{formatCurrency(inv.discount)}</span>
-                                   </div>
-                                )}
-                                {inv.amountPaid > 0 && <p className="text-[9px] font-bold text-emerald-500 uppercase tracking-widest mt-1">Lunas: {formatCurrency(inv.amountPaid)}</p>}
-                             </div>
-                         </div>
-                         <div className="col-span-2 flex flex-col items-center gap-1.5">
+                            <div className="min-w-0">
+                              <p className="text-xs font-bold text-slate-900 truncate">{inv.patient.name}</p>
+                              <p className="text-[11px] font-mono text-slate-500">{inv.patient.medicalRecordNo}</p>
+                            </div>
+                          </div>
+                        </td>
+
+                        <td className="px-4 py-4">
+                          <p className="text-xs font-bold text-slate-800 font-mono">{inv.invoiceNo}</p>
+                          <p className="text-[11px] text-slate-500 mt-0.5">
+                            {new Date(inv.invoiceDate).toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' })}
+                          </p>
+                        </td>
+
+                        <td className="px-4 py-4 text-right">
+                          <p className="text-sm font-black text-slate-900 tabular-nums">{formatCurrency(inv.total)}</p>
+                          {inv.discount > 0 && (
+                            <p className="text-[11px] text-rose-600 font-semibold tabular-nums">
+                              Diskon -{formatCurrency(inv.discount)}
+                            </p>
+                          )}
+                          {inv.amountPaid > 0 && inv.status !== 'paid' && (
+                            <p className="text-[11px] text-emerald-700 font-semibold tabular-nums">
+                              Dibayar {formatCurrency(inv.amountPaid)}
+                            </p>
+                          )}
+                        </td>
+
+                        <td className="px-4 py-4">
+                          <div className="flex flex-col items-center gap-1.5">
                             {getStatusBadge(inv.status)}
                             {inv.isLabDeposit && (
-                                 <span className="px-3 py-1 bg-amber-50 text-amber-600 border border-amber-200 rounded-lg text-[9px] font-black uppercase tracking-widest whitespace-nowrap">Titipan DP Lab</span>
-                              )}
-                            {getExamStatusBadge(inv.registration?.queueNumbers?.[0]?.status)}
-                         </div>
-                         <div className="col-span-1 flex justify-center">
-                            {inv.isPosted ? (
-                              <span className="w-8 h-8 bg-emerald-50 text-emerald-600 rounded-xl flex items-center justify-center border border-emerald-100 tooltip" data-tip="Sudah Diposting">
-                                <FiCheckCircle className="w-4 h-4"/>
-                              </span>
-                            ) : (
-                              <span className="w-8 h-8 bg-amber-50 text-amber-500 rounded-xl flex items-center justify-center border border-amber-200 shadow-sm shadow-amber-100 animate-pulse tooltip" data-tip="BELUM DIPOSTING">
-                                <FiClock className="w-4 h-4"/>
+                              <span className="px-2 py-0.5 bg-amber-50 text-amber-700 border border-amber-200 rounded-md text-[10px] font-bold whitespace-nowrap">
+                                Titipan DP Lab
                               </span>
                             )}
-                         </div>
-                         <div className="col-span-2 flex justify-end gap-2">
-                             <button 
-                                onClick={() => { setSelectedInvoice(inv); setShowDetailModal(true); }} 
-                                className="p-3 bg-gray-50 text-gray-400 rounded-xl hover:bg-primary/5 hover:text-primary transition-colors tooltip"
-                                data-tip="Lihat Detail"
-                             >
-                                <FiEye className="w-4 h-4" />
-                             </button>
+                            {getExamStatusBadge(queueStatus)}
+                          </div>
+                        </td>
 
-                             {user?.role === 'SUPER_ADMIN' && inv.status === 'unpaid' && (
-                                <button 
-                                   onClick={() => handleDeleteInvoice(inv.id)}
-                                   className="p-3 bg-rose-50 text-rose-500 rounded-xl hover:bg-rose-100 transition-colors tooltip"
-                                   data-tip="Hapus Invoice"
-                                >
-                                   <FiTrash2 className="w-4 h-4" />
-                                </button>
-                             )}
+                        <td className="px-4 py-4 text-center">
+                          {inv.isPosted ? (
+                            <span
+                              className="inline-flex items-center gap-1 px-2.5 py-1 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-full text-[11px] font-bold"
+                              title="Sudah diposting ke Buku Besar"
+                            >
+                              <FiCheckCircle className="w-3.5 h-3.5" /> Posted
+                            </span>
+                          ) : (
+                            <span
+                              className="inline-flex items-center gap-1 px-2.5 py-1 bg-amber-50 text-amber-700 border border-amber-200 rounded-full text-[11px] font-bold"
+                              title="Belum diposting ke Buku Besar"
+                            >
+                              <FiClock className="w-3.5 h-3.5" /> Draft
+                            </span>
+                          )}
+                        </td>
 
-                             {!inv.isPosted && ['paid', 'pending_corporate'].includes(inv.status) && (
-                                <button 
-                                   onClick={() => { setInvoiceToPost(inv); setShowPostConfirmModal(true); }}
-                                   className="p-3 bg-gray-50 text-emerald-500 rounded-xl hover:bg-emerald-50 transition-colors tooltip"
-                                   data-tip="Posting ke Jurnal"
-                                >
-                                   <FiShare2 className="w-4 h-4" />
-                                </button>
-                             )}
+                        <td className="px-6 py-4">
+                          <div className="flex items-center justify-end gap-2">
+                            <button
+                              onClick={() => { setSelectedInvoice(inv); setShowDetailModal(true); }}
+                              className="p-2 bg-slate-50 hover:bg-indigo-50 border border-slate-200 hover:border-indigo-200 text-slate-600 hover:text-indigo-700 rounded-lg transition-colors"
+                              title="Lihat Detail Invoice"
+                            >
+                              <FiEye className="w-4 h-4" />
+                            </button>
 
-                             {['unpaid', 'partial', 'pending'].includes(inv.status) ? (
-                                <button 
-                                   disabled={['waiting', 'ongoing', 'triage', 'ready', 'called'].includes(inv.registration?.queueNumbers?.[0]?.status || '')}
-                                   onClick={() => { 
-                                     setSelectedInvoice(inv); 
-                                     const remaining = inv.total - (inv.amountPaid || 0) - (inv.corporateCoverageAmount || 0);
-                                     setReceivedAmount(remaining); 
-                                     setPaymentData({ 
-                                       ...paymentData, 
-                                       amount: remaining, 
-                                       method: 'cash',
-                                       discount: 0,
-                                       discountInput: 0,
-                                       discountType: 'amount',
-                                       corporateCoverageAmount: inv.registration?.coverageType === 'CORPORATE' ? remaining : 0
-                                     }); 
-                                     setShowPaymentModal(true); 
-                                   }} 
-                                   className={`px-5 py-3 rounded-xl text-[10px] font-black tracking-widest uppercase transition-all tooltip ${
-                                     ['waiting', 'ongoing', 'triage', 'ready', 'called'].includes(inv.registration?.queueNumbers?.[0]?.status || '')
-                                     ? 'bg-gray-100 text-gray-400 cursor-not-allowed border border-gray-200'
-                                     : 'bg-primary text-white shadow-lg shadow-primary/20 hover:scale-105 active:scale-95'
-                                   }`}
-                                   data-tip={['waiting', 'ongoing', 'triage', 'ready', 'called'].includes(inv.registration?.queueNumbers?.[0]?.status || '') ? 'Selesaikan Antrian Dahulu' : 'Proses Pembayaran'}
-                                 >
-                                   {['waiting', 'ongoing', 'triage', 'ready', 'called'].includes(inv.registration?.queueNumbers?.[0]?.status || '') ? 'ANTRIAN' : 'BAYAR'}
-                                 </button>
-                             ) : (
-                                <button 
-                                   onClick={() => handleReprintFromInvoice(inv)} 
-                                   className="p-3 bg-gray-50 text-gray-400 rounded-xl hover:bg-sky-50 hover:text-sky-600 transition-colors tooltip"
-                                   data-tip="Cetak Ulang Kwitansi"
-                                >
-                                   <FiFileText className="w-4 h-4" />
-                                </button>
-                             )}
-                         </div>
+                            {user?.role === 'SUPER_ADMIN' && inv.status === 'unpaid' && (
+                              <button
+                                onClick={() => handleDeleteInvoice(inv.id)}
+                                className="p-2 bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-600 rounded-lg transition-colors"
+                                title="Hapus Invoice"
+                              >
+                                <FiTrash2 className="w-4 h-4" />
+                              </button>
+                            )}
+
+                            {!inv.isPosted && ['paid', 'pending_corporate'].includes(inv.status) && (
+                              <button
+                                onClick={() => { setInvoiceToPost(inv); setShowPostConfirmModal(true); }}
+                                className="p-2 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-700 rounded-lg transition-colors"
+                                title="Posting ke Jurnal GL"
+                              >
+                                <FiShare2 className="w-4 h-4" />
+                              </button>
+                            )}
+
+                            {['unpaid', 'partial', 'pending'].includes(inv.status) ? (
+                              <button
+                                disabled={isQueueActive}
+                                onClick={() => {
+                                  setSelectedInvoice(inv);
+                                  setReceivedAmount(remaining);
+                                  setPaymentData({
+                                    ...paymentData,
+                                    amount: remaining,
+                                    method: 'cash',
+                                    discount: 0,
+                                    discountInput: 0,
+                                    discountType: 'amount',
+                                    corporateCoverageAmount: inv.registration?.coverageType === 'CORPORATE' ? remaining : 0,
+                                  });
+                                  setShowPaymentModal(true);
+                                }}
+                                className={`px-3.5 py-2 rounded-lg text-xs font-bold transition-all ${
+                                  isQueueActive
+                                    ? 'bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed'
+                                    : 'bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm'
+                                }`}
+                                title={isQueueActive ? 'Selesaikan antrian pemeriksaan terlebih dahulu' : 'Proses Pembayaran'}
+                              >
+                                {isQueueActive ? 'Antrian' : 'Bayar'}
+                              </button>
+                            ) : (
+                              <button
+                                onClick={() => handleReprintFromInvoice(inv)}
+                                className="inline-flex items-center gap-1.5 px-3 py-2 bg-sky-50 hover:bg-sky-100 border border-sky-200 text-sky-700 rounded-lg text-xs font-bold transition-colors"
+                                title="Cetak Ulang Kwitansi"
+                              >
+                                <FiFileText className="w-3.5 h-3.5" />
+                                <span>Kwitansi</span>
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Mobile & Tablet Cards */}
+            <div className="lg:hidden divide-y divide-slate-100">
+              {invoices.map((inv) => {
+                const queueStatus = inv.registration?.queueNumbers?.[0]?.status || ''
+                const isQueueActive = ['waiting', 'ongoing', 'triage', 'ready', 'called'].includes(queueStatus)
+                const remaining = inv.total - (inv.amountPaid || 0) - (inv.corporateCoverageAmount || 0)
+
+                return (
+                  <div key={inv.id} className="p-4 space-y-3">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="text-sm font-bold text-slate-900 truncate">{inv.patient.name}</p>
+                        <p className="text-[11px] font-mono text-slate-500">{inv.patient.medicalRecordNo} · {inv.invoiceNo}</p>
                       </div>
-                   </motion.div>
-                ))}
-             </div>
-           )}
-        </AnimatePresence>
+                      {getStatusBadge(inv.status)}
+                    </div>
 
-        {/* Pagination Control */}
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-slate-500">
+                        {new Date(inv.invoiceDate).toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' })}
+                      </span>
+                      <span className="text-base font-black text-slate-900 tabular-nums">{formatCurrency(inv.total)}</span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
+                      <div className="flex items-center gap-1.5">
+                        {inv.isPosted ? (
+                          <span className="text-[11px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200">
+                            GL Posted
+                          </span>
+                        ) : (
+                          <span className="text-[11px] font-bold text-amber-700 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200">
+                            GL Draft
+                          </span>
+                        )}
+                        {getExamStatusBadge(queueStatus)}
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        <button
+                          onClick={() => { setSelectedInvoice(inv); setShowDetailModal(true); }}
+                          className="p-2 bg-slate-50 border border-slate-200 text-slate-600 rounded-lg"
+                        >
+                          <FiEye className="w-4 h-4" />
+                        </button>
+                        {['unpaid', 'partial', 'pending'].includes(inv.status) ? (
+                          <button
+                            disabled={isQueueActive}
+                            onClick={() => {
+                              setSelectedInvoice(inv);
+                              setReceivedAmount(remaining);
+                              setPaymentData({
+                                ...paymentData,
+                                amount: remaining,
+                                method: 'cash',
+                                discount: 0,
+                                discountInput: 0,
+                                discountType: 'amount',
+                                corporateCoverageAmount: inv.registration?.coverageType === 'CORPORATE' ? remaining : 0,
+                              });
+                              setShowPaymentModal(true);
+                            }}
+                            className={`px-3.5 py-2 rounded-lg text-xs font-bold ${
+                              isQueueActive ? 'bg-slate-100 text-slate-400' : 'bg-indigo-600 text-white'
+                            }`}
+                          >
+                            {isQueueActive ? 'Antrian' : 'Bayar'}
+                          </button>
+                        ) : (
+                          <button
+                            onClick={() => handleReprintFromInvoice(inv)}
+                            className="px-3 py-2 bg-sky-50 border border-sky-200 text-sky-700 rounded-lg text-xs font-bold"
+                          >
+                            Kwitansi
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          </>
+        )}
+
+        {/* Pagination Bar */}
         {totalPages > 1 && (
-          <div className="flex flex-col sm:flex-row items-center justify-between gap-4 mt-8 px-8 py-5 bg-white border border-gray-100 rounded-[2.2rem] shadow-sm animate-in fade-in duration-300">
-            <p className="text-[10px] font-black text-gray-400 uppercase tracking-widest">
-              Menampilkan {Math.min((page - 1) * 10 + 1, totalItems)} - {Math.min(page * 10, totalItems)} dari {totalItems} Transaksi
+          <div className="flex flex-col sm:flex-row items-center justify-between gap-3 px-6 py-4 bg-slate-50/60 border-t border-slate-100">
+            <p className="text-xs font-semibold text-slate-500">
+              Menampilkan {Math.min((page - 1) * 10 + 1, totalItems)}–{Math.min(page * 10, totalItems)} dari {totalItems} transaksi
             </p>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1.5">
               <button
                 disabled={page === 1}
                 onClick={() => setPage(prev => Math.max(prev - 1, 1))}
-                className={`px-4 py-2.5 bg-gray-50 text-[10px] font-black rounded-xl uppercase tracking-widest transition-all ${
-                  page === 1 ? 'opacity-40 cursor-not-allowed' : 'hover:bg-primary/5 hover:text-primary active:scale-95'
+                className={`px-3.5 py-2 bg-white border border-slate-200 text-xs font-bold rounded-lg transition-all ${
+                  page === 1 ? 'opacity-40 cursor-not-allowed' : 'hover:bg-slate-100 text-slate-700'
                 }`}
               >
                 Sebelumnya
               </button>
-              
-              <div className="flex items-center gap-1">
-                {pageNumbers[0] > 1 && (
-                  <>
-                    <button
-                      onClick={() => setPage(1)}
-                      className={`w-8 h-8 rounded-xl text-[10px] font-black transition-all ${
-                        page === 1 ? 'bg-primary text-white shadow-lg shadow-primary/20' : 'text-gray-400 hover:bg-gray-50'
-                      }`}
-                    >
-                      1
-                    </button>
-                    {pageNumbers[0] > 2 && <span className="text-[10px] font-black text-gray-300 px-1">...</span>}
-                  </>
-                )}
 
-                {pageNumbers.map(p => (
+              {pageNumbers[0] > 1 && (
+                <>
                   <button
-                    key={p}
-                    onClick={() => setPage(p)}
-                    className={`w-8 h-8 rounded-xl text-[10px] font-black transition-all ${
-                      page === p ? 'bg-primary text-white shadow-lg shadow-primary/20 scale-105' : 'text-gray-400 hover:text-gray-600 hover:bg-gray-50'
+                    onClick={() => setPage(1)}
+                    className={`w-8 h-8 rounded-lg text-xs font-bold border ${
+                      page === 1 ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
                     }`}
                   >
-                    {p}
+                    1
                   </button>
-                ))}
+                  {pageNumbers[0] > 2 && <span className="text-xs text-slate-400 px-1">…</span>}
+                </>
+              )}
 
-                {pageNumbers[pageNumbers.length - 1] < totalPages && (
-                  <>
-                    {pageNumbers[pageNumbers.length - 1] < totalPages - 1 && <span className="text-[10px] font-black text-gray-300 px-1">...</span>}
-                    <button
-                      onClick={() => setPage(totalPages)}
-                      className={`w-8 h-8 rounded-xl text-[10px] font-black transition-all ${
-                        page === totalPages ? 'bg-primary text-white shadow-lg shadow-primary/20' : 'text-gray-400 hover:bg-gray-50'
-                      }`}
-                    >
-                      {totalPages}
-                    </button>
-                  </>
-                )}
-              </div>
+              {pageNumbers.map(p => (
+                <button
+                  key={p}
+                  onClick={() => setPage(p)}
+                  className={`w-8 h-8 rounded-lg text-xs font-bold border transition-all ${
+                    page === p
+                      ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm'
+                      : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                  }`}
+                >
+                  {p}
+                </button>
+              ))}
+
+              {pageNumbers[pageNumbers.length - 1] < totalPages && (
+                <>
+                  {pageNumbers[pageNumbers.length - 1] < totalPages - 1 && <span className="text-xs text-slate-400 px-1">…</span>}
+                  <button
+                    onClick={() => setPage(totalPages)}
+                    className={`w-8 h-8 rounded-lg text-xs font-bold border ${
+                      page === totalPages ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    {totalPages}
+                  </button>
+                </>
+              )}
 
               <button
                 disabled={page === totalPages}
                 onClick={() => setPage(prev => Math.min(prev + 1, totalPages))}
-                className={`px-4 py-2.5 bg-gray-50 text-[10px] font-black rounded-xl uppercase tracking-widest transition-all ${
-                  page === totalPages ? 'opacity-40 cursor-not-allowed' : 'hover:bg-primary/5 hover:text-primary active:scale-95'
+                className={`px-3.5 py-2 bg-white border border-slate-200 text-xs font-bold rounded-lg transition-all ${
+                  page === totalPages ? 'opacity-40 cursor-not-allowed' : 'hover:bg-slate-100 text-slate-700'
                 }`}
               >
                 Selanjutnya
@@ -1316,29 +1651,138 @@ export default function FinanceDashboard() {
       <AnimatePresence>
         {showReceiptPreviewModal && receiptPreviewData && (
           <div className="fixed inset-0 z-[80] flex items-center justify-center p-4">
-            <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={() => setShowReceiptPreviewModal(false)} className="absolute inset-0 bg-slate-900/85 backdrop-blur-md" />
-            <motion.div initial={{ opacity: 0, scale: 0.94 }} animate={{ opacity: 1, scale: 1 }} exit={{ opacity: 0, scale: 0.94 }} className="relative w-full max-w-sm bg-white rounded-[2.5rem] shadow-2xl overflow-hidden p-6 text-left">
-               <div className="flex justify-between items-center mb-6">
-                   <h3 className="text-xl font-black uppercase tracking-tighter text-gray-900 leading-none underline decoration-primary/20 decoration-4 underline-offset-8">Receipt Preview</h3>
-                   <button onClick={() => setShowReceiptPreviewModal(false)} className="p-2 hover:bg-gray-100 rounded-xl transition-colors"><FiX className="w-5 h-5" /></button>
-               </div>
-               <div className="bg-gray-50 p-6 rounded-[2rem] border border-gray-100 space-y-4 mb-6">
-                  <div className="text-center space-y-0.5 mb-2">
-                     <p className="text-xs font-black uppercase">{receiptPreviewData.clinicName}</p>
-                     <p className="text-[9px] font-bold text-gray-400 uppercase tracking-widest">{receiptPreviewData.clinicAddress}</p>
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={() => setShowReceiptPreviewModal(false)}
+              className="absolute inset-0 bg-slate-900/75 backdrop-blur-sm"
+            />
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.95 }}
+              className="relative w-full max-w-md bg-white rounded-3xl shadow-2xl overflow-hidden text-left flex flex-col max-h-[90vh]"
+            >
+              <div className="flex justify-between items-center px-6 py-4 border-b border-slate-100">
+                <div>
+                  <h3 className="text-base font-black text-slate-900 tracking-tight">Preview Kwitansi Pembayaran</h3>
+                  <p className="text-[11px] text-slate-500">Format Struk Thermal 80mm Standar RS</p>
+                </div>
+                <button
+                  onClick={() => setShowReceiptPreviewModal(false)}
+                  className="p-2 hover:bg-slate-100 rounded-xl text-slate-500 transition-colors"
+                >
+                  <FiX className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="p-5 overflow-y-auto flex-1 bg-slate-50/70">
+                <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm space-y-3.5">
+                  <div className="text-center pb-3 border-b border-slate-900">
+                    <p className="text-sm font-black uppercase text-slate-900 tracking-tight">{receiptPreviewData.clinicName}</p>
+                    {receiptPreviewData.clinicAddress && receiptPreviewData.clinicAddress !== '-' && (
+                      <p className="text-[11px] text-slate-500 mt-0.5">{receiptPreviewData.clinicAddress}</p>
+                    )}
+                    {receiptPreviewData.clinicPhone && receiptPreviewData.clinicPhone !== '-' && (
+                      <p className="text-[11px] text-slate-500">Telp: {receiptPreviewData.clinicPhone}</p>
+                    )}
                   </div>
-                  <div className="border-t border-dashed border-gray-200" />
-                  <div className="space-y-1 text-[10px] font-bold text-gray-600">
-                     <div className="flex justify-between"><span>No. Invoice</span><span>{receiptPreviewData.invoiceNo}</span></div>
-                     <div className="flex justify-between"><span>Untuk Pasien</span><span>{receiptPreviewData.patientName}</span></div>
+
+                  <div className="text-center py-1 bg-slate-100 rounded-lg text-[10px] font-black uppercase tracking-widest text-slate-700">
+                    Kwitansi Pembayaran
                   </div>
-                  <div className="border-t border-dashed border-gray-200" />
-                  <div className="text-center py-2">
-                     <p className="text-2xl font-black text-gray-900">{formatCurrency(receiptPreviewData.amount)}</p>
-                     <span className="text-[8px] font-black text-emerald-600 py-1 px-2 border border-emerald-100 bg-emerald-50 rounded-lg inline-block mt-2">DIBAYAR LUNAS</span>
+
+                  <div className="space-y-1.5 text-xs">
+                    <div className="flex justify-between gap-4"><span className="text-slate-500">No. Invoice</span><span className="font-mono font-bold text-slate-900">{receiptPreviewData.invoiceNo}</span></div>
+                    <div className="flex justify-between gap-4"><span className="text-slate-500">No. Kwitansi</span><span className="font-mono font-bold text-slate-900">{receiptPreviewData.paymentNo}</span></div>
+                    <div className="flex justify-between gap-4"><span className="text-slate-500">Tanggal</span><span className="font-semibold text-slate-800">{new Date(receiptPreviewData.paymentDate).toLocaleString('id-ID', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })}</span></div>
+                    <div className="flex justify-between gap-4"><span className="text-slate-500">Pasien</span><span className="font-bold text-slate-900 text-right">{receiptPreviewData.patientName}</span></div>
+                    <div className="flex justify-between gap-4"><span className="text-slate-500">No. RM</span><span className="font-mono font-bold text-slate-700">{receiptPreviewData.medicalRecordNo}</span></div>
+                    <div className="flex justify-between gap-4"><span className="text-slate-500">Metode Bayar</span><span className="font-bold text-slate-800">{receiptPreviewData.paymentMethod}</span></div>
+                    <div className="flex justify-between gap-4"><span className="text-slate-500">Kasir</span><span className="font-semibold text-slate-700">{receiptPreviewData.cashierName}</span></div>
                   </div>
-               </div>
-               <button onClick={handlePrintReceipt} className="w-full py-5 bg-emerald-600 text-white rounded-[2rem] text-xs font-black tracking-widest uppercase shadow-xl shadow-emerald-200 active:scale-95 transition-all">CETAK SEKARANG</button>
+
+                  <div className="border-t border-dashed border-slate-300 pt-3">
+                    <p className="text-[10px] font-black uppercase tracking-wider text-slate-500 mb-2">Rincian Layanan</p>
+                    <div className="space-y-2 max-h-40 overflow-y-auto pr-1">
+                      {receiptPreviewData.items.map((item, idx) => (
+                        <div key={item.id || idx} className="flex justify-between gap-3 text-xs">
+                          <div className="min-w-0">
+                            <p className="font-semibold text-slate-800 truncate">{item.description}</p>
+                            <p className="text-[10px] text-slate-500">{item.quantity} × {formatCurrency(item.price)}</p>
+                          </div>
+                          <span className="font-bold text-slate-900 tabular-nums shrink-0">{formatCurrency(item.subtotal)}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="border-t border-dashed border-slate-300 pt-3 space-y-1.5 text-xs tabular-nums">
+                    <div className="flex justify-between text-slate-600">
+                      <span>Subtotal</span>
+                      <span className="font-semibold">{formatCurrency(receiptPreviewData.subtotal)}</span>
+                    </div>
+                    {receiptPreviewData.discount > 0 && (
+                      <div className="flex justify-between text-rose-600 font-bold">
+                        <span>Diskon</span>
+                        <span>- {formatCurrency(receiptPreviewData.discount)}</span>
+                      </div>
+                    )}
+                    <div className="flex justify-between text-sm font-black text-slate-900 pt-2 border-t border-slate-900">
+                      <span>TOTAL TAGIHAN</span>
+                      <span>{formatCurrency(receiptPreviewData.total)}</span>
+                    </div>
+                    {receiptPreviewData.corporateCoverageAmount > 0 && (
+                      <div className="flex justify-between text-slate-600">
+                        <span>Tanggungan Perusahaan</span>
+                        <span className="font-semibold">{formatCurrency(receiptPreviewData.corporateCoverageAmount)}</span>
+                      </div>
+                    )}
+                    <div className="flex justify-between text-slate-900 font-bold">
+                      <span>Dibayar ({receiptPreviewData.paymentMethod})</span>
+                      <span>{formatCurrency(receiptPreviewData.amount)}</span>
+                    </div>
+                  </div>
+
+                  <div className="text-center pt-5 pb-2">
+                    <span
+                      className={`relative inline-block px-5 py-1.5 border-[3px] border-double rounded-md font-black tracking-[0.2em] uppercase select-none -rotate-[11deg] opacity-90 ${
+                        receiptPreviewData.status === 'paid'
+                          ? 'border-emerald-600/85 text-emerald-700/85 shadow-[inset_0_0_0_1px_rgba(5,150,105,0.2)]'
+                          : 'border-amber-600/85 text-amber-700/85 shadow-[inset_0_0_0_1px_rgba(217,119,6,0.2)]'
+                      }`}
+                    >
+                      <span
+                        aria-hidden="true"
+                        className="pointer-events-none absolute -inset-[2px] border border-dashed border-white/60 rounded rotate-[1.5deg]"
+                      />
+                      <span className="block text-base leading-none">
+                        {receiptPreviewData.status === 'paid' ? 'LUNAS' : receiptPreviewData.status === 'partial' ? 'CICILAN' : receiptPreviewData.status.toUpperCase()}
+                      </span>
+                      <span className="block text-[8px] font-bold tracking-[0.18em] border-t border-current mt-1 pt-0.5 leading-none">
+                        {new Date(receiptPreviewData.paymentDate).toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' })}
+                      </span>
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="p-4 border-t border-slate-100 bg-white flex items-center gap-2.5">
+                <button
+                  onClick={() => setShowReceiptPreviewModal(false)}
+                  className="px-4 py-3 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold transition-colors"
+                >
+                  Tutup
+                </button>
+                <button
+                  onClick={handlePrintReceipt}
+                  className="flex-1 py-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-black tracking-wider uppercase shadow-sm transition-all flex items-center justify-center gap-2"
+                >
+                  <FiFileText className="w-4 h-4" />
+                  Cetak Kwitansi
+                </button>
+              </div>
             </motion.div>
           </div>
         )}
