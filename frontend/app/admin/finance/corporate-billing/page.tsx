@@ -1,10 +1,11 @@
 'use client'
 
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useMemo } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
-import { 
-  FiFileText, FiPlus, FiSearch, FiRefreshCw, FiDollarSign, 
-  FiUser, FiCalendar, FiCheckCircle, FiX, FiEye, FiPrinter
+import {
+  FiFileText, FiPlus, FiSearch, FiRefreshCw, FiDollarSign,
+  FiUser, FiCalendar, FiCheckCircle, FiX, FiEye, FiPrinter,
+  FiClock, FiAlertTriangle, FiBriefcase, FiShare2
 } from 'react-icons/fi'
 import { toast } from 'react-hot-toast'
 import api from '@/lib/api'
@@ -39,7 +40,7 @@ interface CorporateInvoice {
 }
 
 export default function CorporateBillingPage() {
-  const { activeClinicId } = useAuthStore()
+  const { activeClinicId, user } = useAuthStore()
   const [invoices, setInvoices] = useState<CorporateInvoice[]>([])
   const [loading, setLoading] = useState(true)
   const [search, setSearch] = useState('')
@@ -184,7 +185,13 @@ export default function CorporateBillingPage() {
     if (selectedBankIdForPrint) {
       bankInfo = banks.find(b => b.id === selectedBankIdForPrint)
     }
-    printCorporateInvoice(selectedInvoice, bankInfo)
+    const activeClinic = user?.clinics?.find((c: any) => c.id === activeClinicId) || user?.clinics?.[0]
+    printCorporateInvoice(selectedInvoice, bankInfo, activeClinic ? {
+      name: activeClinic.name,
+      address: activeClinic.address,
+      phone: activeClinic.phone,
+      email: activeClinic.email,
+    } : undefined)
     setShowPrintBankModal(false)
   }
 
@@ -253,12 +260,55 @@ export default function CorporateBillingPage() {
 
   const getStatusBadge = (status: string) => {
     switch (status) {
-      case 'paid': return <span className="px-3 py-1 bg-emerald-50 text-emerald-600 rounded-lg text-[9px] font-black uppercase tracking-widest border border-emerald-100">Lunas</span>
-      case 'partial': return <span className="px-3 py-1 bg-amber-50 text-amber-600 rounded-lg text-[9px] font-black uppercase tracking-widest border border-amber-100">Cicilan</span>
-      case 'unpaid': return <span className="px-3 py-1 bg-rose-50 text-rose-600 rounded-lg text-[9px] font-black uppercase tracking-widest border border-rose-100">Belum Bayar</span>
-      default: return <span className="px-3 py-1 bg-slate-50 text-slate-500 rounded-lg text-[9px] font-black uppercase tracking-widest border border-slate-100">{status}</span>
+      case 'paid':
+        return <span className="inline-flex items-center px-2.5 py-0.5 bg-emerald-50 text-emerald-700 rounded-full text-[11px] font-bold border border-emerald-200">Lunas</span>
+      case 'partial':
+        return <span className="inline-flex items-center px-2.5 py-0.5 bg-amber-50 text-amber-700 rounded-full text-[11px] font-bold border border-amber-200">Cicilan</span>
+      case 'unpaid':
+        return <span className="inline-flex items-center px-2.5 py-0.5 bg-rose-50 text-rose-700 rounded-full text-[11px] font-bold border border-rose-200">Belum Bayar</span>
+      default:
+        return <span className="inline-flex items-center px-2.5 py-0.5 bg-slate-100 text-slate-600 rounded-full text-[11px] font-bold border border-slate-200">{status}</span>
     }
   }
+
+  const openPaymentModal = (inv: CorporateInvoice) => {
+    const remaining = Math.max(0, Number(inv.total || 0) - Number(inv.amountPaid || 0))
+    setSelectedInvoice(inv)
+    setPaymentData((prev) => ({
+      ...prev,
+      amount: remaining,
+      paymentDate: new Date().toISOString().split('T')[0],
+      transactionRef: '',
+      notes: '',
+    }))
+    setShowPaymentModal(true)
+  }
+
+  const stats = useMemo(() => {
+    const todayStart = new Date()
+    todayStart.setHours(0, 0, 0, 0)
+    let totalBilled = 0
+    let totalPaid = 0
+    let totalRemaining = 0
+    let overdueCount = 0
+    let overdueAmount = 0
+
+    for (const inv of invoices) {
+      const t = Number(inv.total || 0)
+      const p = Number(inv.amountPaid || 0)
+      const rem = Math.max(0, t - p)
+      totalBilled += t
+      totalPaid += p
+      if (inv.status !== 'paid') {
+        totalRemaining += rem
+        if (inv.dueDate && new Date(inv.dueDate) < todayStart) {
+          overdueCount += 1
+          overdueAmount += rem
+        }
+      }
+    }
+    return { totalBilled, totalPaid, totalRemaining, overdueCount, overdueAmount }
+  }, [invoices])
 
   const selectedPartnerInfo = partners.find(p => p.id === selectedPartnerId)
   const selectedPendingData = pendingInvoices.filter(p => selectedPendingIds.includes(p.id))
@@ -268,151 +318,317 @@ export default function CorporateBillingPage() {
   const previewTotal = previewSubtotal - previewDiscount + previewTax
 
   return (
-    <div className="p-4 md:p-8 max-w-[1400px] mx-auto min-h-screen pb-40">
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-6 mb-8 pt-2">
-        <div className="flex items-center gap-4">
-           <div className="p-3 bg-blue-50 rounded-[2rem] shadow-sm">
-              <FiFileText className="w-6 h-6 md:w-8 md:h-8 text-blue-600" />
-           </div>
-           <div>
-              <h1 className="text-xl md:text-3xl font-black text-gray-900 tracking-tight uppercase leading-none">Corporate Billing</h1>
-              <p className="text-[10px] md:text-xs font-bold text-gray-400 uppercase tracking-widest mt-1">Tagihan Bulanan Perusahaan</p>
-           </div>
-        </div>
-        <div className="flex gap-3">
-          <button 
-            onClick={fetchAllPending}
-            className="px-6 py-3 bg-amber-50 hover:bg-amber-100 text-amber-700 rounded-2xl font-black text-[10px] md:text-xs uppercase tracking-widest transition-all flex items-center gap-2 active:scale-95"
-          >
-            <FiEye className="w-4 h-4" /> Unbilled Invoices
-          </button>
-          <button 
-            onClick={() => setShowCreateModal(true)}
-            className="px-6 py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-2xl font-black text-[10px] md:text-xs uppercase tracking-widest transition-all shadow-xl shadow-blue-600/20 flex items-center gap-2 active:scale-95"
-          >
-            <FiPlus className="w-4 h-4" /> Generate Tagihan
-          </button>
-        </div>
-      </div>
+    <div className="w-full px-3 sm:px-5 lg:px-6 py-5 space-y-5 min-h-screen pb-28">
 
-      <div className="bg-white p-4 rounded-[2.5rem] border border-gray-100 shadow-sm mb-8 space-y-4">
-          <div className="flex flex-col md:flex-row gap-3">
-              <div className="flex items-center gap-3 bg-gray-50 px-5 py-3.5 rounded-2xl flex-1 min-w-0">
-                  <FiSearch className="text-gray-400 shrink-0" />
-                  <input 
-                     type="text" 
-                     value={search} 
-                     onChange={(e) => setSearch(e.target.value)} 
-                     placeholder="CARI NO INVOICE / PERUSAHAAN..." 
-                     className="bg-transparent border-none focus:outline-none text-[10px] font-black text-gray-700 w-full uppercase tracking-widest outline-none" 
-                  />
+      {/* ── EXECUTIVE HEADER (Full-Width B2B Billing) ── */}
+      <header className="bg-white rounded-2xl border border-slate-200/80 shadow-sm p-5 md:p-6">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="flex items-start sm:items-center gap-4">
+            <div className="w-12 h-12 bg-indigo-600 rounded-2xl flex items-center justify-center text-white shadow-sm shadow-indigo-200 shrink-0">
+              <FiBriefcase className="w-6 h-6" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h1 className="text-xl md:text-2xl font-black text-slate-900 tracking-tight">
+                  Corporate Billing (B2B)
+                </h1>
+                <span className="px-2.5 py-0.5 bg-slate-100 text-slate-700 rounded-full text-[11px] font-bold">
+                  {invoices.length} Invoice
+                </span>
               </div>
-              <div className="flex items-center gap-1 overflow-x-auto no-scrollbar py-1">
-                 {['all', 'paid', 'unpaid', 'partial'].map((s) => (
-                    <button 
-                       key={s} 
-                       onClick={() => setStatusFilter(s)} 
-                       className={`px-5 py-3.5 rounded-2xl text-[9px] font-black uppercase tracking-widest transition-all ${
-                          statusFilter === s ? 'bg-blue-600 text-white shadow-lg shadow-blue-600/20 scale-105' : 'text-gray-400 hover:text-gray-600 hover:bg-gray-50'
-                       }`}
-                    >
-                       {s}
-                    </button>
-                 ))}
-              </div>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Manajemen tagihan kolektif perusahaan &amp; asuransi, penagihan piutang, pelunasan, cetak PDF, dan posting Jurnal GL.
+              </p>
+            </div>
           </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              onClick={fetchData}
+              disabled={loading}
+              className="inline-flex items-center gap-2 px-3.5 py-2.5 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl text-xs font-bold text-slate-700 transition-all shadow-sm disabled:opacity-60"
+            >
+              <FiRefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+              Refresh
+            </button>
+            <button
+              onClick={fetchAllPending}
+              className="inline-flex items-center gap-2 px-3.5 py-2.5 bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800 rounded-xl text-xs font-bold transition-all"
+            >
+              <FiEye className="w-3.5 h-3.5" />
+              Unbilled Invoices
+            </button>
+            <button
+              onClick={() => setShowCreateModal(true)}
+              className="inline-flex items-center gap-2 px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold transition-all shadow-sm"
+            >
+              <FiPlus className="w-4 h-4" />
+              Generate Tagihan
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* ── KPI SUMMARY CARDS ── */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="bg-white rounded-2xl border border-slate-200/80 shadow-sm p-5 flex items-center gap-4">
+          <div className="w-11 h-11 bg-indigo-50 border border-indigo-100 rounded-xl flex items-center justify-center text-indigo-600 shrink-0">
+            <FiFileText className="w-5 h-5" />
+          </div>
+          <div className="min-w-0">
+            <p className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Total Tagihan B2B</p>
+            <p className="text-xl font-black text-slate-900 tabular-nums truncate mt-0.5">{formatCurrency(stats.totalBilled)}</p>
+          </div>
+        </div>
+
+        <div className="bg-white rounded-2xl border border-slate-200/80 shadow-sm p-5 flex items-center gap-4">
+          <div className="w-11 h-11 bg-emerald-50 border border-emerald-100 rounded-xl flex items-center justify-center text-emerald-600 shrink-0">
+            <FiCheckCircle className="w-5 h-5" />
+          </div>
+          <div className="min-w-0">
+            <p className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Sudah Terbayar</p>
+            <p className="text-xl font-black text-emerald-700 tabular-nums truncate mt-0.5">{formatCurrency(stats.totalPaid)}</p>
+          </div>
+        </div>
+
+        <div className="bg-white rounded-2xl border border-slate-200/80 shadow-sm p-5 flex items-center gap-4">
+          <div className="w-11 h-11 bg-amber-50 border border-amber-100 rounded-xl flex items-center justify-center text-amber-600 shrink-0">
+            <FiClock className="w-5 h-5" />
+          </div>
+          <div className="min-w-0">
+            <p className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Sisa Piutang</p>
+            <p className="text-xl font-black text-amber-700 tabular-nums truncate mt-0.5">{formatCurrency(stats.totalRemaining)}</p>
+          </div>
+        </div>
+
+        <div className="bg-white rounded-2xl border border-slate-200/80 shadow-sm p-5 flex items-center gap-4">
+          <div className={`w-11 h-11 rounded-xl border flex items-center justify-center shrink-0 ${
+            stats.overdueCount > 0
+              ? 'bg-rose-50 border-rose-200 text-rose-600'
+              : 'bg-emerald-50 border-emerald-100 text-emerald-600'
+          }`}>
+            {stats.overdueCount > 0 ? <FiAlertTriangle className="w-5 h-5" /> : <FiCheckCircle className="w-5 h-5" />}
+          </div>
+          <div className="min-w-0">
+            <p className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Jatuh Tempo (Overdue)</p>
+            <p className={`text-xl font-black tabular-nums truncate mt-0.5 ${
+              stats.overdueCount > 0 ? 'text-rose-600' : 'text-emerald-700'
+            }`}>
+              {stats.overdueCount > 0 ? formatCurrency(stats.overdueAmount) : 'Aman'}
+            </p>
+            {stats.overdueCount > 0 && (
+              <p className="text-[11px] text-rose-500 font-semibold">{stats.overdueCount} invoice lewat tempo</p>
+            )}
+          </div>
+        </div>
       </div>
 
-      <div className="space-y-4">
+      {/* ── SEARCH & FILTER BAR ── */}
+      <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-sm flex flex-col lg:flex-row gap-3">
+        <div className="flex items-center gap-2.5 bg-slate-50 border border-slate-200/80 px-4 py-2.5 rounded-xl flex-1 min-w-0 focus-within:ring-2 focus-within:ring-indigo-100 focus-within:border-indigo-400 transition-all">
+          <FiSearch className="text-slate-400 w-4 h-4 shrink-0" />
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Cari nomor invoice atau nama perusahaan mitra..."
+            className="bg-transparent border-none focus:outline-none text-xs font-semibold text-slate-800 w-full placeholder:text-slate-400"
+          />
+          {search && (
+            <button onClick={() => setSearch('')} className="text-slate-400 hover:text-slate-700">
+              <FiX className="w-4 h-4" />
+            </button>
+          )}
+        </div>
+
+        <div className="inline-flex p-1 bg-slate-100 rounded-xl border border-slate-200/70 overflow-x-auto self-start lg:self-auto">
+          {[
+            { key: 'all', label: 'Semua' },
+            { key: 'paid', label: 'Lunas' },
+            { key: 'unpaid', label: 'Belum Bayar' },
+            { key: 'partial', label: 'Cicilan' },
+          ].map((s) => (
+            <button
+              key={s.key}
+              onClick={() => setStatusFilter(s.key)}
+              className={`px-4 py-2 rounded-lg text-xs font-bold transition-all whitespace-nowrap ${
+                statusFilter === s.key
+                  ? 'bg-white text-indigo-700 shadow-sm'
+                  : 'text-slate-500 hover:text-slate-800'
+              }`}
+            >
+              {s.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* ── FULL-WIDTH B2B BILLING TABLE + MOBILE CARDS ── */}
+      <div className="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden">
         {loading ? (
-           <div className="py-20 text-center flex flex-col items-center">
-             <FiRefreshCw className="w-8 h-8 text-blue-600 animate-spin mb-4 opacity-50" />
-             <p className="text-[10px] font-black text-gray-400 uppercase tracking-widest">Loading...</p>
-           </div>
-        ) : invoices.length === 0 ? (
-           <div className="bg-gray-50/50 rounded-[3rem] p-24 text-center border-4 border-dashed border-white flex flex-col items-center">
-              <FiFileText className="w-12 h-12 text-gray-300 mb-4" />
-              <p className="text-xs font-black text-gray-400 uppercase tracking-widest">Belum ada tagihan perusahaan</p>
-           </div>
-        ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 md:gap-6">
-             {invoices.map((inv) => (
-               <div key={inv.id} className="bg-white border border-gray-100 rounded-[2rem] p-6 shadow-sm hover:shadow-2xl hover:border-blue-200 transition-all group relative overflow-hidden">
-                  <div className="absolute top-0 right-0 p-6 opacity-5 group-hover:scale-150 transition-transform duration-700">
-                     <FiDollarSign className="w-32 h-32 text-blue-900" />
-                  </div>
-                  <div className="relative">
-                     <div className="flex justify-between items-start mb-4">
-                        <div>
-                           <p className="text-[9px] font-bold text-gray-400 uppercase tracking-widest mb-1">Invoice No</p>
-                           <p className="text-sm font-black text-gray-900 uppercase">{inv.invoiceNo}</p>
-                        </div>
-                        {getStatusBadge(inv.status)}
-                     </div>
-                     <div className="mb-6">
-                        <p className="text-lg font-black text-blue-950 uppercase">{inv.partner.name}</p>
-                        <p className="text-[10px] font-bold text-gray-500 uppercase tracking-widest">
-                           {inv.patientInvoices.length} Tagihan Pasien
-                        </p>
-                     </div>
-                     <div className="space-y-2 mb-6">
-                        <div className="flex justify-between items-center text-[10px] font-bold text-gray-500 uppercase">
-                           <span>Tgl Invoice</span>
-                           <span>{new Date(inv.invoiceDate).toLocaleDateString('id-ID')}</span>
-                        </div>
-                        <div className="flex justify-between items-center text-[10px] font-bold text-gray-500 uppercase">
-                           <span>Jatuh Tempo</span>
-                           <span className={new Date(inv.dueDate) < new Date() && inv.status !== 'paid' ? 'text-rose-500 font-black' : ''}>
-                              {new Date(inv.dueDate).toLocaleDateString('id-ID')}
-                           </span>
-                        </div>
-                     </div>
-                     <div className="pt-4 border-t border-dashed border-gray-200 flex justify-between items-end">
-                        <div>
-                           <p className="text-[9px] font-bold text-gray-400 uppercase tracking-widest mb-1">Total Tagihan</p>
-                           <p className="text-xl font-black text-blue-600">{formatCurrency(inv.total)}</p>
-                        </div>
-                        <div className="flex gap-2">
-                           <button 
-                              onClick={() => { setSelectedInvoice(inv); setSelectedBankIdForPrint(''); setShowPrintBankModal(true) }}
-                              className="w-10 h-10 bg-gray-50 text-gray-600 rounded-xl flex items-center justify-center hover:bg-gray-800 hover:text-white transition-all shadow-sm"
-                              title="Cetak Invoice PDF"
-                           >
-                              <FiPrinter className="w-4 h-4" />
-                           </button>
-                           {inv.status === 'paid' && !inv.isPosted && (
-                              <button 
-                                 onClick={() => { setSelectedInvoice(inv); setShowPostConfirmModal(true) }}
-                                 className="w-10 h-10 bg-emerald-50 text-emerald-600 rounded-xl flex items-center justify-center hover:bg-emerald-600 hover:text-white transition-all shadow-sm"
-                                 title="Posting Jurnal"
-                              >
-                                 <svg className="w-4 h-4" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><path d="M2 12h4l2-9 5 18 2-9h5"></path></svg>
-                              </button>
-                           )}
-                           {inv.amountPaid > 0 && !inv.isPosted && (
-                              <button 
-                                 onClick={() => handleResetPayment(inv.id)}
-                                 className="w-10 h-10 bg-rose-50 text-rose-600 rounded-xl flex items-center justify-center hover:bg-rose-600 hover:text-white transition-all shadow-sm"
-                                 title="Batal Bayar"
-                              >
-                                 <FiX className="w-4 h-4" />
-                              </button>
-                           )}
-                           {inv.status !== 'paid' && (
-                              <button 
-                                 onClick={() => { setSelectedInvoice(inv); setShowPaymentModal(true) }}
-                                 className="w-10 h-10 bg-blue-50 text-blue-600 rounded-xl flex items-center justify-center hover:bg-blue-600 hover:text-white transition-all shadow-sm"
-                                 title="Proses Pembayaran"
-                              >
-                                 <FiDollarSign className="w-4 h-4" />
-                              </button>
-                           )}
-                        </div>
-                     </div>
-                  </div>
-               </div>
-             ))}
+          <div className="py-24 text-center flex flex-col items-center gap-3">
+            <div className="w-9 h-9 border-[3px] border-indigo-100 border-t-indigo-600 rounded-full animate-spin" />
+            <p className="text-xs font-bold text-slate-500 uppercase tracking-widest">Memuat tagihan korporat...</p>
           </div>
+        ) : invoices.length === 0 ? (
+          <div className="py-20 text-center flex flex-col items-center gap-3">
+            <div className="w-14 h-14 bg-slate-50 border border-slate-100 rounded-2xl flex items-center justify-center text-slate-300">
+              <FiFileText className="w-7 h-7" />
+            </div>
+            <p className="text-sm font-bold text-slate-500">Belum ada tagihan perusahaan ditemukan</p>
+          </div>
+        ) : (
+          <>
+            {/* Desktop Table */}
+            <div className="hidden lg:block overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-slate-50/90 border-b border-slate-200/80 text-[11px] font-bold text-slate-500 uppercase tracking-wider">
+                    <th className="px-6 py-3.5">No. Invoice</th>
+                    <th className="px-4 py-3.5">Perusahaan Mitra</th>
+                    <th className="px-4 py-3.5 text-center">Pasien</th>
+                    <th className="px-4 py-3.5">Tgl. Invoice &amp; Jatuh Tempo</th>
+                    <th className="px-4 py-3.5 text-right">Total Tagihan</th>
+                    <th className="px-4 py-3.5 text-right">Sisa Piutang</th>
+                    <th className="px-4 py-3.5 text-center">Status &amp; GL</th>
+                    <th className="px-6 py-3.5 text-right">Tindakan</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {invoices.map((inv) => {
+                    const remaining = Math.max(0, Number(inv.total || 0) - Number(inv.amountPaid || 0))
+                    const isOverdue = inv.status !== 'paid' && inv.dueDate && new Date(inv.dueDate) < new Date()
+                    return (
+                      <tr key={inv.id} className="hover:bg-slate-50/80 transition-colors">
+                        <td className="px-6 py-4 font-mono font-black text-indigo-700 whitespace-nowrap">
+                          {inv.invoiceNo}
+                        </td>
+                        <td className="px-4 py-4">
+                          <p className="font-bold text-slate-900">{inv.partner.name}</p>
+                          <p className="text-[11px] text-slate-500 font-mono">{inv.partner.companyCode}</p>
+                        </td>
+                        <td className="px-4 py-4 text-center">
+                          <span className="inline-flex px-2.5 py-0.5 bg-slate-100 text-slate-700 rounded-full font-bold tabular-nums">
+                            {inv.patientInvoices?.length || 0}
+                          </span>
+                        </td>
+                        <td className="px-4 py-4 whitespace-nowrap">
+                          <p className="text-slate-700 font-semibold">
+                            {new Date(inv.invoiceDate).toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' })}
+                          </p>
+                          <p className={`text-[11px] mt-0.5 ${isOverdue ? 'text-rose-600 font-bold' : 'text-slate-500'}`}>
+                            JT: {new Date(inv.dueDate).toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' })}
+                            {isOverdue && ' (Overdue)'}
+                          </p>
+                        </td>
+                        <td className="px-4 py-4 text-right font-black text-slate-900 tabular-nums whitespace-nowrap">
+                          {formatCurrency(inv.total)}
+                        </td>
+                        <td className={`px-4 py-4 text-right font-bold tabular-nums whitespace-nowrap ${remaining > 0 ? 'text-rose-600' : 'text-emerald-700'}`}>
+                          {remaining > 0 ? formatCurrency(remaining) : 'Rp 0'}
+                        </td>
+                        <td className="px-4 py-4">
+                          <div className="flex flex-col items-center gap-1">
+                            {getStatusBadge(inv.status)}
+                            {inv.isPosted ? (
+                              <span className="text-[10px] font-bold text-emerald-700">GL Posted</span>
+                            ) : (
+                              <span className="text-[10px] font-semibold text-slate-400">GL Draft</span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="px-6 py-4">
+                          <div className="flex items-center justify-end gap-2">
+                            <button
+                              onClick={() => { setSelectedInvoice(inv); setSelectedBankIdForPrint(''); setShowPrintBankModal(true) }}
+                              className="p-2 bg-slate-50 hover:bg-slate-800 hover:text-white border border-slate-200 text-slate-600 rounded-lg transition-colors"
+                              title="Cetak Invoice PDF"
+                            >
+                              <FiPrinter className="w-4 h-4" />
+                            </button>
+                            {inv.status === 'paid' && !inv.isPosted && (
+                              <button
+                                onClick={() => { setSelectedInvoice(inv); setShowPostConfirmModal(true) }}
+                                className="p-2 bg-emerald-50 hover:bg-emerald-600 hover:text-white border border-emerald-200 text-emerald-700 rounded-lg transition-colors"
+                                title="Posting ke Jurnal GL"
+                              >
+                                <FiShare2 className="w-4 h-4" />
+                              </button>
+                            )}
+                            {inv.amountPaid > 0 && !inv.isPosted && (
+                              <button
+                                onClick={() => handleResetPayment(inv.id)}
+                                className="p-2 bg-rose-50 hover:bg-rose-600 hover:text-white border border-rose-200 text-rose-600 rounded-lg transition-colors"
+                                title="Batalkan Pembayaran"
+                              >
+                                <FiX className="w-4 h-4" />
+                              </button>
+                            )}
+                            {inv.status !== 'paid' && (
+                              <button
+                                onClick={() => openPaymentModal(inv)}
+                                className="inline-flex items-center gap-1 px-3 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-[11px] font-bold transition-colors shadow-sm"
+                                title="Proses Pembayaran"
+                              >
+                                <FiDollarSign className="w-3.5 h-3.5" />
+                                Bayar
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Mobile Cards */}
+            <div className="lg:hidden divide-y divide-slate-100">
+              {invoices.map((inv) => {
+                const remaining = Math.max(0, Number(inv.total || 0) - Number(inv.amountPaid || 0))
+                const isOverdue = inv.status !== 'paid' && inv.dueDate && new Date(inv.dueDate) < new Date()
+                return (
+                  <div key={inv.id} className="p-4 space-y-3">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="text-sm font-bold text-slate-900 truncate">{inv.partner.name}</p>
+                        <p className="text-[11px] font-mono text-indigo-700">{inv.invoiceNo} · {inv.patientInvoices?.length || 0} pasien</p>
+                      </div>
+                      {getStatusBadge(inv.status)}
+                    </div>
+                    <div className="flex items-center justify-between text-xs">
+                      <span className={isOverdue ? 'text-rose-600 font-bold' : 'text-slate-500'}>
+                        JT: {new Date(inv.dueDate).toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' })}
+                      </span>
+                      <span className="text-base font-black text-slate-900 tabular-nums">{formatCurrency(inv.total)}</span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100">
+                      <span className="text-[11px] font-semibold text-slate-500">
+                        Sisa: <strong className={remaining > 0 ? 'text-rose-600' : 'text-emerald-700'}>{formatCurrency(remaining)}</strong>
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          onClick={() => { setSelectedInvoice(inv); setSelectedBankIdForPrint(''); setShowPrintBankModal(true) }}
+                          className="p-2 bg-slate-50 border border-slate-200 text-slate-600 rounded-lg"
+                        >
+                          <FiPrinter className="w-4 h-4" />
+                        </button>
+                        {inv.status !== 'paid' && (
+                          <button
+                            onClick={() => openPaymentModal(inv)}
+                            className="px-3.5 py-2 bg-indigo-600 text-white rounded-lg text-xs font-bold"
+                          >
+                            Bayar
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          </>
         )}
       </div>
 
