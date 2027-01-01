@@ -192,7 +192,7 @@ export const getDashboardStats = async (req: Request, res: Response) => {
         prisma.journalDetail.aggregate({
           where: {
             coa: { category: 'REVENUE' },
-            journalEntry: { ...clinicFilter }
+            journalEntry: { entryType: { not: 'CLOSING' }, ...clinicFilter }
           },
           _sum: { debit: true, credit: true }
         }),
@@ -200,7 +200,7 @@ export const getDashboardStats = async (req: Request, res: Response) => {
         prisma.journalDetail.aggregate({
           where: {
             coa: { category: 'EXPENSE' },
-            journalEntry: { ...clinicFilter }
+            journalEntry: { entryType: { not: 'CLOSING' }, ...clinicFilter }
           },
           _sum: { debit: true, credit: true }
         }),
@@ -241,14 +241,14 @@ export const getDashboardStats = async (req: Request, res: Response) => {
         prisma.journalDetail.aggregate({
           where: {
             coa: { category: 'REVENUE' },
-            journalEntry: { clinicId: c.id }
+            journalEntry: { clinicId: c.id, entryType: { not: 'CLOSING' } }
           },
           _sum: { debit: true, credit: true }
         }),
         prisma.journalDetail.aggregate({
           where: {
             coa: { category: 'EXPENSE' },
-            journalEntry: { clinicId: c.id }
+            journalEntry: { clinicId: c.id, entryType: { not: 'CLOSING' } }
           },
           _sum: { debit: true, credit: true }
         }),
@@ -288,14 +288,14 @@ export const getDashboardStats = async (req: Request, res: Response) => {
             _sum: { debit: true, credit: true },
             where: {
               coa: { category: 'REVENUE' },
-              journalEntry: { date: { gte: s, lte: e }, ...clinicFilter }
+              journalEntry: { date: { gte: s, lte: e }, entryType: { not: 'CLOSING' }, ...clinicFilter }
             },
           }),
           prisma.journalDetail.aggregate({
             _sum: { debit: true, credit: true },
             where: {
               coa: { category: 'EXPENSE' },
-              journalEntry: { date: { gte: s, lte: e }, ...clinicFilter }
+              journalEntry: { date: { gte: s, lte: e }, entryType: { not: 'CLOSING' }, ...clinicFilter }
             },
           }),
         ])
@@ -322,14 +322,14 @@ export const getDashboardStats = async (req: Request, res: Response) => {
             _sum: { debit: true, credit: true },
             where: {
               coa: { category: 'REVENUE' },
-              journalEntry: { date: { gte: s, lte: e }, ...clinicFilter }
+              journalEntry: { date: { gte: s, lte: e }, entryType: { not: 'CLOSING' }, ...clinicFilter }
             },
           }),
           prisma.journalDetail.aggregate({
             _sum: { debit: true, credit: true },
             where: {
               coa: { category: 'EXPENSE' },
-              journalEntry: { date: { gte: s, lte: e }, ...clinicFilter }
+              journalEntry: { date: { gte: s, lte: e }, entryType: { not: 'CLOSING' }, ...clinicFilter }
             },
           }),
         ])
@@ -351,14 +351,14 @@ export const getDashboardStats = async (req: Request, res: Response) => {
             _sum: { debit: true, credit: true },
             where: {
               coa: { category: 'REVENUE' },
-              journalEntry: { date: { gte: s, lte: e }, ...clinicFilter }
+              journalEntry: { date: { gte: s, lte: e }, entryType: { not: 'CLOSING' }, ...clinicFilter }
             },
           }),
           prisma.journalDetail.aggregate({
             _sum: { debit: true, credit: true },
             where: {
               coa: { category: 'EXPENSE' },
-              journalEntry: { date: { gte: s, lte: e }, ...clinicFilter }
+              journalEntry: { date: { gte: s, lte: e }, entryType: { not: 'CLOSING' }, ...clinicFilter }
             },
           }),
         ])
