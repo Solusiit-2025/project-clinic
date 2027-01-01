@@ -22,6 +22,7 @@ export const getSystemAccounts = async (req: Request, res: Response) => {
     // Define the full list of required system accounts in a logical order
     const defaults = [
         { key: 'ACCOUNTS_RECEIVABLE', name: 'Piutang Usaha (AR)' },
+        { key: 'ACCOUNTS_RECEIVABLE_B2B', name: 'Piutang B2B / Corporate / Asuransi' },
         { key: 'SALES_REVENUE', name: 'Pendapatan Penjualan Obat' },
         { key: 'SERVICE_REVENUE', name: 'Pendapatan Jasa Medis' },
         { key: 'LAB_REVENUE', name: 'Pendapatan Laboratorium / Diagnostik' },
@@ -144,6 +145,7 @@ export const seedSystemAccounts = async (req: Request, res: Response) => {
     try {
         const defaults = [
             { key: 'ACCOUNTS_RECEIVABLE', name: 'Piutang Usaha' },
+            { key: 'ACCOUNTS_RECEIVABLE_B2B', name: 'Piutang B2B / Corporate / Asuransi' },
             { key: 'SALES_REVENUE', name: 'Pendapatan Penjualan' },
             { key: 'SERVICE_REVENUE', name: 'Pendapatan Jasa Medis' },
             { key: 'CASH_ACCOUNT', name: 'Kas Utama' },

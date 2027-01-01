@@ -654,6 +654,212 @@ export const createJournalEntry = async (req: Request, res: Response) => {
 }
 
 /**
+ * Get Year-End Closing Readiness Status (Pre-Flight Audit)
+ */
+export const getYearEndClosingStatus = async (req: Request, res: Response) => {
+    try {
+        const yearParam = Number(req.query.year)
+        const year = Number.isInteger(yearParam) && yearParam >= 2000 && yearParam <= 2100
+            ? yearParam
+            : new Date().getFullYear() - 1
+        const currentClinicId = (req as any).clinicId
+        const isAdminView = (req as any).isAdminView
+        const targetClinicId = req.query.clinicId
+            ? String(req.query.clinicId)
+            : (isAdminView ? undefined : currentClinicId)
+        const closingClinicId = targetClinicId || currentClinicId
+
+        const start = parseLocalDate(`${year}-01-01`, false)
+        const end = parseLocalDate(`${year}-12-31`, true)
+
+        const [
+            existingClosing,
+            plAccounts,
+            plAggs,
+            sysRE,
+            unpostedInvoices,
+            unpostedCorporate,
+            allJournals,
+            cashCoas,
+            cashAggs,
+        ] = await Promise.all([
+            prisma.journalEntry.findFirst({
+                where: {
+                    entryType: 'CLOSING',
+                    date: { gte: start, lte: end },
+                    ...(closingClinicId ? { clinicId: closingClinicId } : {}),
+                },
+                select: { id: true, referenceNo: true, date: true, description: true },
+            }),
+            prisma.chartOfAccount.findMany({
+                where: {
+                    accountType: 'DETAIL',
+                    category: { in: ['REVENUE', 'EXPENSE'] },
+                    ...(closingClinicId ? { OR: [{ clinicId: closingClinicId }, { clinicId: null }] } : {}),
+                },
+                select: { id: true, code: true, name: true, category: true },
+            }),
+            prisma.journalDetail.groupBy({
+                by: ['coaId'],
+                where: {
+                    journalEntry: {
+                        date: { gte: start, lte: end },
+                        entryType: { not: 'CLOSING' },
+                        ...(closingClinicId ? { clinicId: closingClinicId } : {}),
+                    },
+                },
+                _sum: { debit: true, credit: true },
+            }),
+            prisma.systemAccount.findFirst({
+                where: {
+                    key: 'RETAINED_EARNINGS',
+                    ...(closingClinicId ? { OR: [{ clinicId: closingClinicId }, { clinicId: null }] } : {}),
+                },
+                include: { coa: { select: { id: true, code: true, name: true } } },
+                orderBy: { clinicId: 'desc' },
+            }),
+            prisma.invoice.findMany({
+                where: {
+                    invoiceDate: { gte: start, lte: end },
+                    status: 'paid',
+                    isPosted: false,
+                    ...(closingClinicId ? { clinicId: closingClinicId } : {}),
+                },
+                select: { id: true, invoiceNo: true, total: true },
+            }),
+            (prisma as any).corporateInvoice.findMany({
+                where: {
+                    invoiceDate: { gte: start, lte: end },
+                    status: 'paid',
+                    isPosted: false,
+                    ...(closingClinicId ? { clinicId: closingClinicId } : {}),
+                },
+                select: { id: true, invoiceNo: true, total: true },
+            }),
+            prisma.journalEntry.findMany({
+                where: {
+                    date: { gte: start, lte: end },
+                    ...(closingClinicId ? { clinicId: closingClinicId } : {}),
+                },
+                select: {
+                    id: true,
+                    referenceNo: true,
+                    details: { select: { debit: true, credit: true } },
+                },
+            }),
+            prisma.chartOfAccount.findMany({
+                where: {
+                    accountType: 'DETAIL',
+                    code: { startsWith: '1-11' },
+                    ...(closingClinicId ? { OR: [{ clinicId: closingClinicId }, { clinicId: null }] } : {}),
+                },
+                select: { id: true, code: true, name: true, openingBalance: true },
+                orderBy: { code: 'asc' },
+            }),
+            prisma.journalDetail.groupBy({
+                by: ['coaId'],
+                where: {
+                    journalEntry: {
+                        date: { lte: end },
+                        ...(closingClinicId ? { clinicId: closingClinicId } : {}),
+                    },
+                },
+                _sum: { debit: true, credit: true },
+            }),
+        ])
+
+        const fallbackRE = !sysRE?.coa
+            ? await prisma.chartOfAccount.findFirst({
+                where: {
+                    code: { startsWith: '3-2001' },
+                    ...(closingClinicId ? { OR: [{ clinicId: closingClinicId }, { clinicId: null }] } : {}),
+                },
+                select: { id: true, code: true, name: true },
+                orderBy: { clinicId: 'desc' },
+              })
+            : null
+        const retainedEarningsAccount = sysRE?.coa || fallbackRE || null
+
+        const aggMap = new Map(plAggs.map(a => [a.coaId, a._sum]))
+        let totalRevenue = 0
+        let totalExpense = 0
+        let activeAccountsCount = 0
+        for (const acc of plAccounts) {
+            const sums = aggMap.get(acc.id) || { debit: 0, credit: 0 }
+            const bal = roundCurrency(
+                acc.category === 'REVENUE'
+                    ? (sums.credit || 0) - (sums.debit || 0)
+                    : (sums.debit || 0) - (sums.credit || 0)
+            )
+            if (bal !== 0) {
+                activeAccountsCount++
+                if (acc.category === 'REVENUE') totalRevenue = roundCurrency(totalRevenue + bal)
+                else totalExpense = roundCurrency(totalExpense + bal)
+            }
+        }
+        const netProfit = roundCurrency(totalRevenue - totalExpense)
+
+        let unbalancedCount = 0
+        const unbalancedRefs: string[] = []
+        for (const j of allJournals) {
+            const d = j.details.reduce((s, x) => s + Number(x.debit || 0), 0)
+            const cr = j.details.reduce((s, x) => s + Number(x.credit || 0), 0)
+            if (Math.abs(d - cr) > 0.05) {
+                unbalancedCount++
+                if (unbalancedRefs.length < 5) unbalancedRefs.push(j.referenceNo || j.id)
+            }
+        }
+
+        const cashAggMap = new Map(cashAggs.map(a => [a.coaId, a._sum]))
+        const negativeCashAccounts = cashCoas
+            .map((acc) => {
+                const sums = cashAggMap.get(acc.id) || { debit: 0, credit: 0 }
+                const balance = roundCurrency((acc.openingBalance || 0) + (sums.debit || 0) - (sums.credit || 0))
+                return { code: acc.code, name: acc.name, balance }
+            })
+            .filter(a => a.balance < -0.01)
+
+        const unpostedInvoicesTotal = roundCurrency(
+            unpostedInvoices.reduce((s, i) => s + Number(i.total || 0), 0)
+        )
+        const unpostedCorporateTotal = roundCurrency(
+            unpostedCorporate.reduce((s: number, i: any) => s + Number(i.total || 0), 0)
+        )
+
+        const isClosed = Boolean(existingClosing)
+        const canClose = !isClosed && unbalancedCount === 0 && Boolean(retainedEarningsAccount) && activeAccountsCount > 0
+
+        res.json({
+            year,
+            isClosed,
+            closingJournal: existingClosing,
+            retainedEarningsAccount,
+            summary: {
+                totalRevenue,
+                totalExpense,
+                netProfit,
+                activeAccountsCount,
+                totalPLAccounts: plAccounts.length,
+            },
+            checks: {
+                totalJournals: allJournals.length,
+                unbalancedCount,
+                unbalancedRefs,
+                unpostedInvoicesCount: unpostedInvoices.length,
+                unpostedInvoicesTotal,
+                unpostedCorporateCount: unpostedCorporate.length,
+                unpostedCorporateTotal,
+                unpostedCorporateRefs: unpostedCorporate.map((c: any) => c.invoiceNo),
+                negativeCashAccounts,
+            },
+            canClose,
+        })
+    } catch (e) {
+        res.status(500).json({ message: (e as Error).message })
+    }
+}
+
+/**
  * Process Year-End Closing (Tutup Buku)
  */
 export const postYearEndClosing = async (req: Request, res: Response) => {
@@ -682,6 +888,25 @@ export const postYearEndClosing = async (req: Request, res: Response) => {
             return res.status(400).json({ message: `Tutup Buku untuk tahun ${year} sudah dilakukan.` })
         }
 
+        // 1b. Safety check: ensure zero unbalanced journals in target year
+        const journalsCheck = await prisma.journalEntry.findMany({
+            where: {
+                date: { gte: start, lte: end },
+                ...(closingClinicId ? { clinicId: closingClinicId } : {})
+            },
+            select: { referenceNo: true, details: { select: { debit: true, credit: true } } }
+        })
+        const unbalanced = journalsCheck.find(j => {
+            const d = j.details.reduce((s, x) => s + Number(x.debit || 0), 0)
+            const c = j.details.reduce((s, x) => s + Number(x.credit || 0), 0)
+            return Math.abs(d - c) > 0.05
+        })
+        if (unbalanced) {
+            return res.status(400).json({
+                message: `Tidak dapat menutup buku: ditemukan jurnal tidak seimbang (${unbalanced.referenceNo || 'tanpa ref'}). Perbaiki terlebih dahulu.`
+            })
+        }
+
         // 2. Fetch all Rev/Exp Detail accounts
         const accounts = await prisma.chartOfAccount.findMany({
             where: {
@@ -699,7 +924,7 @@ export const postYearEndClosing = async (req: Request, res: Response) => {
             },
             orderBy: { clinicId: 'desc' }
         })
-        
+
         // Fallback to searching by code if not mapped — gunakan 3-2001 (Laba Ditahan)
         const reCoa = sysAccount
             ? await prisma.chartOfAccount.findUnique({ where: { id: sysAccount.coaId } })
@@ -715,31 +940,33 @@ export const postYearEndClosing = async (req: Request, res: Response) => {
             throw new Error('Akun Laba Ditahan (Retained Earnings) tidak ditemukan atau belum dipetakan di System Accounts.')
         }
 
-        // 4. Calculate Net Balances for each account
+        // 4. Calculate Net Balances in ONE single groupBy query (avoids remote DB transaction timeout)
         const result = await prisma.$transaction(async (tx) => {
+            const groupedAggs = await tx.journalDetail.groupBy({
+                by: ['coaId'],
+                where: {
+                    coaId: { in: accounts.map(a => a.id) },
+                    journalEntry: {
+                        date: { gte: start, lte: end },
+                        entryType: { not: 'CLOSING' },
+                        ...(closingClinicId ? { clinicId: closingClinicId } : {})
+                    }
+                },
+                _sum: { debit: true, credit: true }
+            })
+            const aggMap = new Map(groupedAggs.map(a => [a.coaId, a._sum]))
+
             const closingDetails: { coaId: string; debit: number; credit: number; description: string }[] = []
             let totalProfitLoss = 0
 
             for (const acc of accounts) {
-                const aggregates = await tx.journalDetail.aggregate({
-                    where: {
-                        coaId: acc.id,
-                        journalEntry: {
-                            date: { gte: start, lte: end },
-                            entryType: { not: 'CLOSING' },
-                            ...(closingClinicId ? { clinicId: closingClinicId } : {})
-                        }
-                    },
-                    _sum: { debit: true, credit: true }
-                })
-
-                const debit = aggregates._sum.debit || 0
-                const credit = aggregates._sum.credit || 0
+                const sums = aggMap.get(acc.id) || { debit: 0, credit: 0 }
+                const debit = sums.debit || 0
+                const credit = sums.credit || 0
                 const balance = roundCurrency(acc.category === 'REVENUE' ? (credit - debit) : (debit - credit))
 
                 if (balance !== 0) {
                     if (acc.category === 'REVENUE') {
-                        // Revenue normal balance is Credit: if balance > 0 reverse with DEBIT; if < 0 (contra-revenue) reverse with CREDIT
                         closingDetails.push({
                             coaId: acc.id,
                             debit: balance > 0 ? balance : 0,
@@ -748,7 +975,6 @@ export const postYearEndClosing = async (req: Request, res: Response) => {
                         })
                         totalProfitLoss = roundCurrency(totalProfitLoss + balance)
                     } else {
-                        // Expense normal balance is Debit: if balance > 0 reverse with CREDIT; if < 0 reverse with DEBIT
                         closingDetails.push({
                             coaId: acc.id,
                             debit: balance < 0 ? Math.abs(balance) : 0,
@@ -766,7 +992,6 @@ export const postYearEndClosing = async (req: Request, res: Response) => {
 
             // 5. Add Retained Earnings entry
             if (totalProfitLoss > 0) {
-                // Net Profit -> Credit Equity
                 closingDetails.push({
                     coaId: reCoa.id,
                     debit: 0,
@@ -774,7 +999,6 @@ export const postYearEndClosing = async (req: Request, res: Response) => {
                     description: `Pemindahan Laba Bersih Tahun ${year} ke Laba Ditahan`
                 })
             } else if (totalProfitLoss < 0) {
-                // Net Loss -> Debit Equity
                 closingDetails.push({
                     coaId: reCoa.id,
                     debit: roundCurrency(Math.abs(totalProfitLoss)),
@@ -783,7 +1007,7 @@ export const postYearEndClosing = async (req: Request, res: Response) => {
                 })
             }
 
-            // 6. Create Closing Journal (pada akhir hari 31 Desember WIB)
+            // 6. Create Closing Journal (pada 31 Desember WIB)
             const journal = await tx.journalEntry.create({
                 data: {
                     date: new Date(`${year}-12-31T12:00:00.000+07:00`),
@@ -798,7 +1022,7 @@ export const postYearEndClosing = async (req: Request, res: Response) => {
             })
 
             return journal
-        })
+        }, { maxWait: 10000, timeout: 60000 })
 
         res.status(201).json({ message: 'Tutup Buku berhasil diproses.', data: result })
     } catch (e) {

@@ -569,3 +569,336 @@ export const getExecutiveSummary = async (req: Request, res: Response) => {
     res.status(500).json({ message: (e as Error).message })
   }
 }
+
+/**
+ * GET /api/executive/annual-report?year=2026
+ * Comprehensive Hospital-Grade Annual Financial & Operational Report
+ */
+export const getAnnualReport = async (req: Request, res: Response) => {
+  try {
+    const clinicId = (req as any).clinicId
+    const isAdminView = (req as any).isAdminView
+    const targetClinicId = req.query.clinicId
+      ? String(req.query.clinicId)
+      : (isAdminView ? undefined : clinicId)
+    const activeClinicId = targetClinicId || clinicId
+
+    const yearParam = Number(req.query.year)
+    const year = Number.isInteger(yearParam) && yearParam >= 2000 && yearParam <= 2100
+      ? yearParam
+      : new Date().getFullYear() - 1
+
+    const start = new Date(`${year}-01-01T00:00:00+07:00`)
+    const end = new Date(`${year}-12-31T23:59:59.999+07:00`)
+    const prevStart = new Date(`${year - 1}-01-01T00:00:00+07:00`)
+    const prevEnd = new Date(`${year - 1}-12-31T23:59:59.999+07:00`)
+    const r2 = (n: number) => Math.round((Number(n) || 0) * 100) / 100
+    const clinicFilter = activeClinicId ? { clinicId: activeClinicId } : {}
+
+    const [
+      clinicInfo,
+      siteSettings,
+      closingJournal,
+      allCoas,
+      plAggsYear,
+      plAggsPrev,
+      bsAggsAsOf,
+      registrationsYear,
+      newPatientsCount,
+      prescriptionsCount,
+      labOrdersCount,
+      commissionsYear,
+    ] = await Promise.all([
+      activeClinicId
+        ? prisma.clinic.findUnique({
+            where: { id: activeClinicId },
+            select: { name: true, address: true, phone: true, email: true, code: true },
+          })
+        : Promise.resolve(null),
+      prisma.siteSetting.findMany({
+        where: {
+          key: { in: ['clinic_name', 'clinic_address', 'clinic_phone', 'clinic_email', 'clinic_leader_name', 'clinic_city', 'clinic_code'] },
+          OR: [...(activeClinicId ? [{ clinicId: activeClinicId }] : []), { clinicId: null }],
+        },
+      }),
+      prisma.journalEntry.findFirst({
+        where: { entryType: 'CLOSING', date: { gte: start, lte: end }, ...clinicFilter },
+        select: { id: true, referenceNo: true, date: true },
+      }),
+      prisma.chartOfAccount.findMany({
+        where: {
+          accountType: 'DETAIL',
+          ...(activeClinicId ? { OR: [{ clinicId: activeClinicId }, { clinicId: null }] } : {}),
+        },
+        orderBy: { code: 'asc' },
+      }),
+      prisma.journalDetail.groupBy({
+        by: ['coaId'],
+        where: { journalEntry: { date: { gte: start, lte: end }, entryType: { not: 'CLOSING' }, ...clinicFilter } },
+        _sum: { debit: true, credit: true },
+      }),
+      prisma.journalDetail.groupBy({
+        by: ['coaId'],
+        where: { journalEntry: { date: { gte: prevStart, lte: prevEnd }, entryType: { not: 'CLOSING' }, ...clinicFilter } },
+        _sum: { debit: true, credit: true },
+      }),
+      prisma.journalDetail.groupBy({
+        by: ['coaId'],
+        where: { journalEntry: { date: { lte: end }, ...clinicFilter } },
+        _sum: { debit: true, credit: true },
+      }),
+      prisma.registration.findMany({
+        where: { registrationDate: { gte: start, lte: end }, ...clinicFilter },
+        select: { id: true, patientId: true, registrationDate: true },
+      }),
+      prisma.patient.count({
+        where: {
+          createdAt: { gte: start, lte: end },
+          ...(activeClinicId ? { registrations: { some: { clinicId: activeClinicId } } } : {}),
+        },
+      }),
+      prisma.prescription.count({
+        where: {
+          prescriptionDate: { gte: start, lte: end },
+          ...(activeClinicId ? { medicalRecord: { clinicId: activeClinicId } } : {}),
+        },
+      }),
+      prisma.labOrder.count({
+        where: {
+          orderDate: { gte: start, lte: end },
+          ...(activeClinicId
+            ? {
+                OR: [
+                  { registration: { clinicId: activeClinicId } },
+                  { medicalRecord: { clinicId: activeClinicId } },
+                ],
+              }
+            : {}),
+        },
+      }),
+      (prisma as any).doctorCommission.findMany({
+        where: { date: { gte: start, lte: end }, ...clinicFilter },
+        select: {
+          doctorId: true,
+          amount: true,
+          doctor: { select: { name: true, specialization: true } },
+          invoice: { select: { total: true, patientId: true } },
+        },
+      }),
+    ])
+
+    const settingMap: Record<string, string> = {}
+    siteSettings.forEach((s: any) => { settingMap[s.key] = s.value })
+
+    // P&L line items
+    const yearMap = new Map(plAggsYear.map(a => [a.coaId, a._sum]))
+    const prevMap = new Map(plAggsPrev.map(a => [a.coaId, a._sum]))
+    const bsMap = new Map(bsAggsAsOf.map(a => [a.coaId, a._sum]))
+
+    const revenues: { code: string; name: string; amount: number; prevAmount: number }[] = []
+    const expenses: { code: string; name: string; amount: number; prevAmount: number }[] = []
+    const assets: { code: string; name: string; balance: number }[] = []
+    const liabilities: { code: string; name: string; balance: number }[] = []
+    const equity: { code: string; name: string; balance: number }[] = []
+
+    let totalRevenue = 0
+    let totalExpense = 0
+    let prevTotalRevenue = 0
+    let prevTotalExpense = 0
+    let totalAssets = 0
+    let currentAssets = 0
+    let totalLiabilities = 0
+    let equityBeforeEarnings = 0
+
+    for (const c of allCoas) {
+      const sy = yearMap.get(c.id) || { debit: 0, credit: 0 }
+      const sp = prevMap.get(c.id) || { debit: 0, credit: 0 }
+      const sb = bsMap.get(c.id) || { debit: 0, credit: 0 }
+
+      if (c.category === 'REVENUE') {
+        const amt = r2((sy.credit || 0) - (sy.debit || 0))
+        const pAmt = r2((sp.credit || 0) - (sp.debit || 0))
+        if (amt !== 0 || pAmt !== 0) revenues.push({ code: c.code, name: c.name, amount: amt, prevAmount: pAmt })
+        totalRevenue = r2(totalRevenue + amt)
+        prevTotalRevenue = r2(prevTotalRevenue + pAmt)
+      } else if (c.category === 'EXPENSE') {
+        const amt = r2((sy.debit || 0) - (sy.credit || 0))
+        const pAmt = r2((sp.debit || 0) - (sp.credit || 0))
+        if (amt !== 0 || pAmt !== 0) expenses.push({ code: c.code, name: c.name, amount: amt, prevAmount: pAmt })
+        totalExpense = r2(totalExpense + amt)
+        prevTotalExpense = r2(prevTotalExpense + pAmt)
+      } else if (c.category === 'ASSET') {
+        const bal = r2((c.openingBalance || 0) + (sb.debit || 0) - (sb.credit || 0))
+        if (bal !== 0) assets.push({ code: c.code, name: c.name, balance: bal })
+        totalAssets = r2(totalAssets + bal)
+        if (c.code.startsWith('1-1')) currentAssets = r2(currentAssets + bal)
+      } else if (c.category === 'LIABILITY') {
+        const bal = r2((c.openingBalance || 0) + (sb.credit || 0) - (sb.debit || 0))
+        if (bal !== 0) liabilities.push({ code: c.code, name: c.name, balance: bal })
+        totalLiabilities = r2(totalLiabilities + bal)
+      } else if (c.category === 'EQUITY') {
+        const bal = r2((c.openingBalance || 0) + (sb.credit || 0) - (sb.debit || 0))
+        if (bal !== 0) equity.push({ code: c.code, name: c.name, balance: bal })
+        equityBeforeEarnings = r2(equityBeforeEarnings + bal)
+      }
+    }
+
+    const netProfit = r2(totalRevenue - totalExpense)
+    const prevNetProfit = r2(prevTotalRevenue - prevTotalExpense)
+    const netMargin = totalRevenue > 0 ? r2((netProfit / totalRevenue) * 100) : 0
+    const expenseRatio = totalRevenue > 0 ? r2((totalExpense / totalRevenue) * 100) : 0
+
+    // If year is not closed yet, include Laba Tahun Berjalan in equity
+    const isClosed = Boolean(closingJournal)
+    const currentYearEarnings = isClosed ? 0 : netProfit
+    const totalEquity = r2(equityBeforeEarnings + currentYearEarnings)
+    const totalPasiva = r2(totalLiabilities + totalEquity)
+    const bsDiff = r2(totalAssets - totalPasiva)
+
+    // Monthly breakdown (Jan-Dec)
+    const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des']
+    const monthly = await Promise.all(
+      Array.from({ length: 12 }, async (_, m) => {
+        const mm = String(m + 1).padStart(2, '0')
+        const lastDay = new Date(year, m + 1, 0).getDate()
+        const mStart = new Date(`${year}-${mm}-01T00:00:00+07:00`)
+        const mEnd = new Date(`${year}-${mm}-${String(lastDay).padStart(2, '0')}T23:59:59.999+07:00`)
+
+        const [rAgg, eAgg] = await Promise.all([
+          prisma.journalDetail.aggregate({
+            _sum: { credit: true, debit: true },
+            where: { coa: { category: 'REVENUE' }, journalEntry: { date: { gte: mStart, lte: mEnd }, entryType: { not: 'CLOSING' }, ...clinicFilter } },
+          }),
+          prisma.journalDetail.aggregate({
+            _sum: { debit: true, credit: true },
+            where: { coa: { category: 'EXPENSE' }, journalEntry: { date: { gte: mStart, lte: mEnd }, entryType: { not: 'CLOSING' }, ...clinicFilter } },
+          }),
+        ])
+        const rev = r2((rAgg._sum.credit || 0) - (rAgg._sum.debit || 0))
+        const exp = r2((eAgg._sum.debit || 0) - (eAgg._sum.credit || 0))
+        const prof = r2(rev - exp)
+        const visits = registrationsYear.filter(r => {
+          const wib = new Date(new Date(r.registrationDate).getTime() + 7 * 3600 * 1000)
+          return wib.getUTCMonth() === m
+        }).length
+
+        return {
+          month: m + 1,
+          label: MONTH_NAMES[m],
+          revenue: rev,
+          expense: exp,
+          profit: prof,
+          margin: rev > 0 ? r2((prof / rev) * 100) : 0,
+          visits,
+          arpv: visits > 0 ? r2(rev / visits) : 0,
+        }
+      })
+    )
+
+    // Top doctors for the year
+    const docMap = new Map<string, { name: string; specialization: string; patients: Set<string>; commission: number; revenue: number; seenInv: Set<string> }>()
+    for (const c of commissionsYear) {
+      const k = c.doctorId
+      const entry = docMap.get(k) || {
+        name: c.doctor?.name || '-',
+        specialization: c.doctor?.specialization || 'Dokter Umum',
+        patients: new Set<string>(),
+        commission: 0,
+        revenue: 0,
+        seenInv: new Set<string>(),
+      }
+      entry.commission = r2(entry.commission + Number(c.amount || 0))
+      if (c.invoice?.patientId) entry.patients.add(c.invoice.patientId)
+      if (c.invoice && !entry.seenInv.has(c.invoice.patientId + '_' + c.invoice.total)) {
+        entry.seenInv.add(c.invoice.patientId + '_' + c.invoice.total)
+        entry.revenue = r2(entry.revenue + Number(c.invoice.total || 0))
+      }
+      docMap.set(k, entry)
+    }
+    const topDoctors = Array.from(docMap.values())
+      .map(d => ({
+        name: d.name,
+        specialization: d.specialization,
+        patients: d.patients.size,
+        revenue: d.revenue,
+        commission: d.commission,
+        commissionRatio: d.revenue > 0 ? r2((d.commission / d.revenue) * 100) : 0,
+      }))
+      .sort((a, b) => b.commission - a.commission)
+      .slice(0, 10)
+
+    const totalVisits = registrationsYear.length
+    const uniquePatients = new Set(registrationsYear.map(r => r.patientId)).size
+    const arpv = totalVisits > 0 ? r2(totalRevenue / totalVisits) : 0
+    const costPerPatient = totalVisits > 0 ? r2(totalExpense / totalVisits) : 0
+
+    const currentRatio = totalLiabilities > 0 ? r2(currentAssets / totalLiabilities) : null
+    const debtToEquity = totalEquity > 0 ? r2((totalLiabilities / totalEquity) * 100) : 0
+    const roe = totalEquity > 0 ? r2((netProfit / totalEquity) * 100) : 0
+    const assetTurnover = totalAssets > 0 ? r2(totalRevenue / totalAssets) : 0
+
+    res.json({
+      year,
+      isClosed,
+      closingJournal,
+      generatedAt: new Date().toISOString(),
+      clinic: {
+        name: settingMap['clinic_name'] || clinicInfo?.name || 'Klinik Pratama Yasfina',
+        address: settingMap['clinic_address'] || clinicInfo?.address || '-',
+        phone: settingMap['clinic_phone'] || clinicInfo?.phone || '-',
+        email: settingMap['clinic_email'] || clinicInfo?.email || '-',
+        leaderName: settingMap['clinic_leader_name'] || 'Direktur',
+        city: settingMap['clinic_city'] || 'Bogor',
+        code: settingMap['clinic_code'] || clinicInfo?.code || '-',
+      },
+      profitLoss: {
+        revenues,
+        expenses,
+        totalRevenue,
+        totalExpense,
+        netProfit,
+        netMargin,
+        expenseRatio,
+        prevTotalRevenue,
+        prevTotalExpense,
+        prevNetProfit,
+      },
+      balanceSheet: {
+        asOf: `${year}-12-31`,
+        assets,
+        totalAssets,
+        currentAssets,
+        liabilities,
+        totalLiabilities,
+        equity,
+        equityBeforeEarnings,
+        currentYearEarnings,
+        totalEquity,
+        totalPasiva,
+        diff: bsDiff,
+      },
+      ratios: {
+        netMargin,
+        expenseRatio,
+        currentRatio,
+        debtToEquity,
+        roe,
+        assetTurnover,
+      },
+      operations: {
+        totalVisits,
+        uniquePatients,
+        newPatients: newPatientsCount,
+        totalPrescriptions: prescriptionsCount,
+        totalLabOrders: labOrdersCount,
+        arpv,
+        costPerPatient,
+      },
+      monthly,
+      topDoctors,
+    })
+  } catch (e) {
+    console.error('[AnnualReport] Error:', e)
+    res.status(500).json({ message: (e as Error).message })
+  }
+}

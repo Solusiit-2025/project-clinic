@@ -73,7 +73,6 @@ export const FINANCE_GROUPS = [
       { icon: FiBriefcase, label: 'Tagihan Perusahaan (B2B)', href: '/admin/finance/corporate-billing' },
       { icon: FiRepeat, label: 'Transfer Antar Kas', href: '/admin/finance/cash-transfer' },
       { icon: FiDollarSign, label: 'Laporan Jasa Medik', href: '/admin/finance/reports/doctor-fees', roles: ['SUPER_ADMIN', 'ADMIN', 'ACCOUNTING', 'STAFF', 'RECEPTIONIST'] },
-      { icon: FiClock, label: 'Tutup Buku (Closing)', href: '/admin/finance/closing', roles: ['SUPER_ADMIN', 'ADMIN', 'ACCOUNTING'] },
     ]
   },
   {
@@ -98,6 +97,7 @@ export const FINANCE_GROUPS = [
       { icon: FiLayers, label: 'Chart of Accounts (COA)', href: '/admin/master/coa' },
       { icon: FiCpu, label: 'System Account Mapping', href: '/admin/master/system-accounts' },
       { icon: FiCreditCard, label: 'Rekening Bank', href: '/admin/master/banks' },
+      { icon: FiLock, label: 'Tutup Buku (Closing)', href: '/admin/finance/closing', roles: ['SUPER_ADMIN', 'ADMIN', 'ACCOUNTING'] },
     ]
   }
 ]

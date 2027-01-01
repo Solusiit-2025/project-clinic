@@ -391,9 +391,18 @@ export const postCorporateInvoice = async (req: Request, res: Response) => {
       }
 
       const getCoaByCode = async (code: string) => {
-        const coa = await tx.chartOfAccount.findFirst({
-          where: { code, OR: [{ clinicId: targetClinicId }, { clinicId: null }] }
-        })
+        const coa =
+          await tx.chartOfAccount.findFirst({
+            where: { code, OR: [{ clinicId: targetClinicId }, { clinicId: null }] },
+          }) ||
+          await tx.chartOfAccount.findFirst({
+            where: {
+              accountType: 'DETAIL',
+              code: { startsWith: code },
+              OR: [{ clinicId: targetClinicId }, { clinicId: null }],
+            },
+            orderBy: { clinicId: 'desc' },
+          })
         return await resolveSpecificCoa(coa, targetClinicId)
       }
 
@@ -445,7 +454,7 @@ export const postCorporateInvoice = async (req: Request, res: Response) => {
       })
 
       return { updatedCInv, journals }
-    })
+    }, { maxWait: 10000, timeout: 30000 })
 
     res.status(201).json({ message: 'Posting pelunasan Corporate B2B berhasil', data: result })
   } catch (e: any) {

@@ -13,8 +13,9 @@ import {
   FiAlertTriangle, FiRefreshCw, FiPackage, FiActivity,
   FiCheckCircle, FiCreditCard, FiShield, FiBarChart2,
   FiArrowUp, FiArrowDown, FiClock, FiHome, FiUserPlus,
-  FiPrinter, FiInfo, FiChevronDown, FiChevronUp, FiArrowLeft,
+  FiPrinter, FiInfo, FiChevronDown, FiChevronUp, FiArrowLeft, FiFileText,
 } from 'react-icons/fi'
+import AnnualReportTab from './AnnualReportTab'
 import api from '@/lib/api'
 import { format } from 'date-fns'
 import { id as localeId } from 'date-fns/locale'
@@ -248,7 +249,7 @@ export default function ExecutiveSummaryPage() {
   const [errorMsg, setErrorMsg] = useState('')
   const [refreshing, setRefreshing] = useState(false)
   const [isClient, setIsClient] = useState(false)
-  const [activeTab, setActiveTab] = useState<'profitability' | 'cash' | 'receivable' | 'doctor' | 'inventory' | 'kpi' | 'trend' | 'branch'>('profitability')
+  const [activeTab, setActiveTab] = useState<'annual' | 'profitability' | 'cash' | 'receivable' | 'doctor' | 'inventory' | 'kpi' | 'trend' | 'branch'>('annual')
   const [selectedBucket, setSelectedBucket] = useState<any>(null)
 
   const currentMonthStr = format(new Date(), 'yyyy-MM')
@@ -318,6 +319,7 @@ export default function ExecutiveSummaryPage() {
   const over90Value = ag.buckets?.[3]?.value || 0
 
   const TABS = [
+    { key: 'annual',        label: 'Laporan Tahunan', icon: FiFileText },
     { key: 'profitability', label: 'Profitabilitas',  icon: FiDollarSign },
     { key: 'cash',          label: 'Kas & Bank',      icon: FiCreditCard },
     { key: 'receivable',    label: 'Aging Piutang',   icon: FiShield },
@@ -455,6 +457,11 @@ export default function ExecutiveSummaryPage() {
           )
         })}
       </nav>
+
+      {/* ══════════════════════════════════════════════════════
+          TAB 0: LAPORAN TAHUNAN (REALISTIC HOSPITAL BOARD REPORT)
+      ══════════════════════════════════════════════════════ */}
+      {activeTab === 'annual' && <AnnualReportTab />}
 
       {/* ══════════════════════════════════════════════════════
           TAB 1: PROFITABILITAS
